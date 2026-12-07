@@ -195,7 +195,21 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
       request[1] = 2;  // Ready.
     }
   }
-  const uint32_t result = static_cast<uint32_t>(cvars::nui_pscam_result);
+  uint32_t result = static_cast<uint32_t>(cvars::nui_pscam_result);
+  // Word 5 is only a completion routine on requests that take one; the state
+  // request (0) leaves other values there.
+  uint32_t completion_routine = request[5];
+  if (code == 0 || completion_routine < 0x82000000 ||
+      completion_routine >= 0x90000000 || (completion_routine & 3)) {
+    completion_routine = 0;
+  }
+  // Like an I/O request: a request whose completion routine will run later
+  // returns STATUS_PENDING. Returning success instead tells the caller it is
+  // already done, and it reuses the request block.
+  const bool fake = cvars::nui_fake_camera && result == 0;
+  if (fake && completion_routine) {
+    result = X_STATUS_PENDING;
+  }
   XELOGI(
       "Kinect: PsCamDeviceRequest({:08X}) code {:02X} -> {:08X}, block "
       "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
@@ -204,14 +218,7 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
       uint32_t(request[5]), uint32_t(request[6]), uint32_t(request[7]),
       uint32_t(request[8]), uint32_t(request[9]));
 
-  if (cvars::nui_fake_camera && result == 0) {
-    // Word 5 is only a completion routine on requests that take one; the
-    // state request (0) leaves other values there.
-    uint32_t completion_routine = request[5];
-    if (code == 0 || completion_routine < 0x82000000 ||
-        completion_routine >= 0x90000000 || (completion_routine & 3)) {
-      completion_routine = 0;
-    }
+  if (fake) {
     {
       std::lock_guard<std::mutex> lock(fake_camera_mutex);
       if (code == 5 && completion_routine) {
