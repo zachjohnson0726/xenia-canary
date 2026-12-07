@@ -205,10 +205,16 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
       uint32_t(request[8]), uint32_t(request[9]));
 
   if (cvars::nui_fake_camera && result == 0) {
-    const uint32_t completion_routine = request[5];
+    // Word 5 is only a completion routine on requests that take one; the
+    // state request (0) leaves other values there.
+    uint32_t completion_routine = request[5];
+    if (code == 0 || completion_routine < 0x82000000 ||
+        completion_routine >= 0x90000000 || (completion_routine & 3)) {
+      completion_routine = 0;
+    }
     {
       std::lock_guard<std::mutex> lock(fake_camera_mutex);
-      if (code == 5) {
+      if (code == 5 && completion_routine) {
         fake_camera_reads.push_back(
             {request_ptr.value(), completion_routine, request[6], request[7]});
       } else if (completion_routine) {
