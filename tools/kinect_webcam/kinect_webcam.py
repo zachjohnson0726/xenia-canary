@@ -1,0 +1,195 @@
+"""Kinect webcam tool for the Xenia Kinect research build.
+
+Tracks your body with a webcam (Google MediaPipe Pose), turns the pose into a
+Kinect skeleton (20 joints, meters, Kinect skeleton space) and sends it to
+Xenia over UDP on 127.0.0.1. Xenia uses it in place of the Kinect's own
+skeleton when [Kinect] nui_skeleton_udp_port matches --port.
+
+Packet (little-endian): b"KNCT", u32 version (1), u32 flags (bit 0: tracked),
+then 20 x (x, y, z) float32.
+
+Keys in the preview window: Q or Esc quits, M flips left/right.
+"""
+
+import argparse
+import math
+import socket
+import struct
+import time
+
+import cv2
+import mediapipe as mp
+import numpy as np
+
+# MediaPipe Pose landmark indices.
+NOSE = 0
+LEFT_EAR, RIGHT_EAR = 7, 8
+LEFT_SHOULDER, RIGHT_SHOULDER = 11, 12
+LEFT_ELBOW, RIGHT_ELBOW = 13, 14
+LEFT_WRIST, RIGHT_WRIST = 15, 16
+LEFT_PINKY, RIGHT_PINKY = 17, 18
+LEFT_INDEX, RIGHT_INDEX = 19, 20
+LEFT_HIP, RIGHT_HIP = 23, 24
+LEFT_KNEE, RIGHT_KNEE = 25, 26
+LEFT_ANKLE, RIGHT_ANKLE = 27, 28
+LEFT_FOOT, RIGHT_FOOT = 31, 32
+
+KINECT_JOINT_NAMES = [
+    "HipCenter", "Spine", "ShoulderCenter", "Head",
+    "ShoulderLeft", "ElbowLeft", "WristLeft", "HandLeft",
+    "ShoulderRight", "ElbowRight", "WristRight", "HandRight",
+    "HipLeft", "KneeLeft", "AnkleLeft", "FootLeft",
+    "HipRight", "KneeRight", "AnkleRight", "FootRight",
+]
+
+
+def mid(a, b):
+    return (a + b) * 0.5
+
+
+def to_kinect_joints(world):
+    """MediaPipe world landmarks (meters, origin between the hips, y down,
+    x to the image's right) to 20 Kinect joints relative to the hip center
+    (y up, x to the sensor's left, z away from the sensor)."""
+    p = np.array([[-l.x, -l.y, l.z] for l in world.landmark], dtype=np.float32)
+    hip_center = mid(p[LEFT_HIP], p[RIGHT_HIP])
+    shoulder_center = mid(p[LEFT_SHOULDER], p[RIGHT_SHOULDER])
+    head = mid(p[LEFT_EAR], p[RIGHT_EAR])
+    head[1] += 0.05
+    joints = [
+        hip_center,
+        hip_center + (shoulder_center - hip_center) * 0.3,
+        shoulder_center,
+        head,
+        p[LEFT_SHOULDER], p[LEFT_ELBOW], p[LEFT_WRIST],
+        mid(p[LEFT_PINKY], p[LEFT_INDEX]),
+        p[RIGHT_SHOULDER], p[RIGHT_ELBOW], p[RIGHT_WRIST],
+        mid(p[RIGHT_PINKY], p[RIGHT_INDEX]),
+        p[LEFT_HIP], p[LEFT_KNEE], p[LEFT_ANKLE], p[LEFT_FOOT],
+        p[RIGHT_HIP], p[RIGHT_KNEE], p[RIGHT_ANKLE], p[RIGHT_FOOT],
+    ]
+    return np.array(joints, dtype=np.float32) - hip_center
+
+
+def estimate_distance(image_landmarks, world, frame_width, fov_degrees):
+    """Distance to the player from shoulder width: real width (world, m)
+    against width in the image (pixels)."""
+    focal = (frame_width * 0.5) / math.tan(math.radians(fov_degrees) * 0.5)
+    ls, rs = image_landmarks.landmark[LEFT_SHOULDER], image_landmarks.landmark[RIGHT_SHOULDER]
+    width_px = math.hypot((ls.x - rs.x) * frame_width, 0.0)
+    wl, wr = world.landmark[LEFT_SHOULDER], world.landmark[RIGHT_SHOULDER]
+    width_m = math.dist((wl.x, wl.y, wl.z), (wr.x, wr.y, wr.z))
+    if width_px < 5 or width_m < 0.05:
+        return None
+    return focal * width_m / width_px
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--camera", type=int, default=0, help="webcam index (default 0)")
+    parser.add_argument("--port", type=int, default=7790, help="Xenia's UDP port (default 7790)")
+    parser.add_argument("--fov", type=float, default=60.0,
+                        help="webcam horizontal field of view in degrees (default 60)")
+    parser.add_argument("--hip-height", type=float, default=0.0,
+                        help="hip height relative to the virtual sensor, meters (default 0)")
+    parser.add_argument("--distance", type=float, default=0.0,
+                        help="fixed distance to the player in meters (default: estimate)")
+    parser.add_argument("--mirror", action="store_true", help="flip left and right")
+    parser.add_argument("--no-preview", action="store_true", help="don't show the preview window")
+    args = parser.parse_args()
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    target = ("127.0.0.1", args.port)
+
+    capture = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
+    if not capture.isOpened():
+        capture = cv2.VideoCapture(args.camera)
+    capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    if not capture.isOpened():
+        print(f"Could not open webcam {args.camera}. Try --camera 1.")
+        return 1
+
+    pose = mp.solutions.pose.Pose(model_complexity=1, smooth_landmarks=True,
+                                  min_detection_confidence=0.5,
+                                  min_tracking_confidence=0.5)
+    drawing = mp.solutions.drawing_utils
+    mirror = args.mirror
+    distance = 2.2
+    sent = 0
+    last_time = time.time()
+    fps = 0.0
+    print(f"Sending Kinect skeletons to 127.0.0.1:{args.port}. Q or Esc quits, M flips left/right.")
+
+    while True:
+        ok, frame = capture.read()
+        if not ok:
+            time.sleep(0.01)
+            continue
+        height, width = frame.shape[:2]
+        result = pose.process(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+
+        tracked = False
+        joints = np.zeros((20, 3), dtype=np.float32)
+        if result.pose_world_landmarks and result.pose_landmarks:
+            lm = result.pose_landmarks.landmark
+            visible = min(lm[LEFT_SHOULDER].visibility, lm[RIGHT_SHOULDER].visibility)
+            if visible > 0.5:
+                tracked = True
+                joints = to_kinect_joints(result.pose_world_landmarks)
+                if mirror:
+                    joints[:, 0] *= -1.0
+                    joints = joints[[0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7,
+                                     16, 17, 18, 19, 12, 13, 14, 15]]
+                if args.distance > 0:
+                    distance = args.distance
+                else:
+                    estimate = estimate_distance(result.pose_landmarks,
+                                                 result.pose_world_landmarks, width, args.fov)
+                    if estimate:
+                        distance += (min(max(estimate, 1.0), 4.0) - distance) * 0.1
+                # Where the hips are in the picture moves the player left/right.
+                hip_x = (lm[LEFT_HIP].x + lm[RIGHT_HIP].x) * 0.5
+                focal = (width * 0.5) / math.tan(math.radians(args.fov) * 0.5)
+                offset_x = -(hip_x - 0.5) * width / focal * distance
+                if mirror:
+                    offset_x = -offset_x
+                joints[:, 0] += offset_x
+                joints[:, 1] += args.hip_height
+                joints[:, 2] += distance
+
+        packet = b"KNCT" + struct.pack("<II", 1, 1 if tracked else 0) + joints.astype("<f4").tobytes()
+        sock.sendto(packet, target)
+        sent += 1
+
+        now = time.time()
+        fps = fps * 0.9 + (1.0 / max(now - last_time, 1e-3)) * 0.1
+        last_time = now
+
+        if not args.no_preview:
+            preview = frame.copy()
+            if result.pose_landmarks:
+                drawing.draw_landmarks(preview, result.pose_landmarks,
+                                       mp.solutions.pose.POSE_CONNECTIONS)
+            status = "TRACKED" if tracked else "no player"
+            color = (0, 200, 0) if tracked else (0, 0, 255)
+            cv2.putText(preview, f"{status}  {distance:.1f} m  {fps:.0f} fps  port {args.port}"
+                        f"{'  mirrored' if mirror else ''}",
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
+            cv2.putText(preview, "Q/Esc: quit   M: flip left/right", (10, height - 12),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            cv2.imshow("Kinect webcam -> Xenia", cv2.flip(preview, 1))
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), 27):
+                break
+            if key == ord("m"):
+                mirror = not mirror
+
+    capture.release()
+    cv2.destroyAllWindows()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

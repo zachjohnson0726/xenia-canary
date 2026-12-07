@@ -22,6 +22,7 @@
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/memory.h"
+#include "xenia/base/platform.h"
 #include "xenia/base/string_util.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
@@ -30,6 +31,19 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
+
+#ifdef XE_PLATFORM_WIN32
+// clang-format off
+#include "xenia/base/platform_win.h"
+#include <WS2tcpip.h>
+#include <WinSock2.h>
+// clang-format on
+#else
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
 DEFINE_bool(
     nui_fake_camera, false,
@@ -64,6 +78,11 @@ DEFINE_bool(nui_fake_skeleton, false,
             "Kinect research: with nui_skeleton_function, report one tracked "
             "player standing about 2 m away and waving.",
             "Kinect");
+DEFINE_int32(nui_skeleton_udp_port, 0,
+             "Kinect research: UDP port on 127.0.0.1 where a skeleton tracker "
+             "(the Kinect webcam tool) sends joints. 0 turns it off. Its "
+             "skeleton replaces the fake player while it is sending.",
+             "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
@@ -238,11 +257,23 @@ void StoreVector(uint8_t* base, uint32_t offset, float x, float y, float z,
   StoreBEFloat(base, offset + 12, w);
 }
 
-// A player standing about 2.2 m from the sensor, one hand raised and waving,
-// in skeleton space (meters; y up, z away from the sensor).
+// Writes one tracked NUI_SKELETON_DATA from 20 joints in skeleton space
+// (meters; y up, z away from the sensor), Kinect joint order.
+void FillSkeleton(uint8_t* skeleton, const float joints[][3]) {
+  StoreBE32(skeleton, 0x00, 2);           // NUI_SKELETON_TRACKED.
+  StoreBE32(skeleton, 0x04, 1);           // Tracking ID.
+  StoreBE32(skeleton, 0x08, 0xFFFFFFFF);  // Enrollment index: none.
+  StoreBE32(skeleton, 0x0C, 0xFF);        // User index: none.
+  StoreVector(skeleton, 0x10, joints[0][0], joints[0][1], joints[0][2], 1.0f);
+  for (uint32_t i = 0; i < kSkeletonJointCount; ++i) {
+    StoreVector(skeleton, 0x20 + i * 16, joints[i][0], joints[i][1],
+                joints[i][2], 1.0f);
+    StoreBE32(skeleton, 0x160 + i * 4, 2);  // Joint tracked.
+  }
+}
+
+// A player standing about 2.2 m from the sensor, one hand raised and waving.
 void FillFakeSkeleton(uint8_t* skeleton, uint32_t frame_number) {
-  const float wave = 0.12f * std::sin(frame_number * 0.25f);
-  const float z = 2.2f;
   static const float kJoints[kSkeletonJointCount][3] = {
       {0.0f, 0.05f, 0.0f},      // Hip center.
       {0.0f, 0.15f, 0.0f},      // Spine.
@@ -265,20 +296,84 @@ void FillFakeSkeleton(uint8_t* skeleton, uint32_t frame_number) {
       {0.11f, -0.75f, 0.0f},    // Ankle right.
       {0.11f, -0.80f, -0.1f},   // Foot right.
   };
-  StoreBE32(skeleton, 0x00, 2);           // NUI_SKELETON_TRACKED.
-  StoreBE32(skeleton, 0x04, 1);           // Tracking ID.
-  StoreBE32(skeleton, 0x08, 0xFFFFFFFF);  // Enrollment index: none.
-  StoreBE32(skeleton, 0x0C, 0xFF);        // User index: none.
-  StoreVector(skeleton, 0x10, kJoints[0][0], kJoints[0][1], z, 1.0f);
+  const float wave = 0.12f * std::sin(frame_number * 0.25f);
+  float joints[kSkeletonJointCount][3];
   for (uint32_t i = 0; i < kSkeletonJointCount; ++i) {
-    float x = kJoints[i][0];
-    if (i == 10 || i == 11) {
-      x += wave;
-    }
-    StoreVector(skeleton, 0x20 + i * 16, x, kJoints[i][1], z + kJoints[i][2],
-                1.0f);
-    StoreBE32(skeleton, 0x160 + i * 4, 2);  // Joint tracked.
+    joints[i][0] = kJoints[i][0] + ((i == 10 || i == 11) ? wave : 0.0f);
+    joints[i][1] = kJoints[i][1];
+    joints[i][2] = 2.2f + kJoints[i][2];
   }
+  FillSkeleton(skeleton, joints);
+}
+
+// The latest skeleton from the webcam tool. Packet (little-endian): "KNCT",
+// u32 version (1), u32 flags (bit 0: a player is tracked), 20 x 3 f32 joints
+// in skeleton space.
+struct NetworkSkeleton {
+  std::mutex mutex;
+  bool tracked = false;
+  float joints[kSkeletonJointCount][3] = {};
+  std::chrono::steady_clock::time_point received;
+};
+NetworkSkeleton network_skeleton;
+
+void SkeletonReceiverMain(int port) {
+#ifdef XE_PLATFORM_WIN32
+  WSADATA wsa_data = {};
+  WSAStartup(MAKEWORD(2, 2), &wsa_data);
+  using socket_t = SOCKET;
+  const socket_t invalid_socket = INVALID_SOCKET;
+#else
+  using socket_t = int;
+  const socket_t invalid_socket = -1;
+#endif
+  socket_t sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (sock == invalid_socket) {
+    XELOGE("Kinect: could not create the skeleton socket");
+    return;
+  }
+  sockaddr_in address = {};
+  address.sin_family = AF_INET;
+  address.sin_port = htons(static_cast<uint16_t>(port));
+  address.sin_addr.s_addr = htonl(0x7F000001);  // 127.0.0.1
+  if (bind(sock, reinterpret_cast<sockaddr*>(&address), sizeof(address)) != 0) {
+    XELOGE("Kinect: could not listen for skeletons on port {}", port);
+    return;
+  }
+  XELOGI("Kinect: listening for skeletons on 127.0.0.1:{}", port);
+  constexpr size_t kPacketSize = 12 + kSkeletonJointCount * 3 * 4;
+  uint8_t packet[512];
+  uint32_t packets = 0;
+  while (true) {
+    const int received =
+        recv(sock, reinterpret_cast<char*>(packet), sizeof(packet), 0);
+    if (received < static_cast<int>(kPacketSize) ||
+        std::memcmp(packet, "KNCT", 4) != 0) {
+      continue;
+    }
+    uint32_t flags;
+    std::memcpy(&flags, packet + 8, 4);
+    std::lock_guard<std::mutex> lock(network_skeleton.mutex);
+    network_skeleton.tracked = (flags & 1) != 0;
+    std::memcpy(network_skeleton.joints, packet + 12,
+                sizeof(network_skeleton.joints));
+    network_skeleton.received = std::chrono::steady_clock::now();
+    if (++packets == 1) {
+      XELOGI("Kinect: first skeleton received from the webcam tool");
+    }
+  }
+}
+
+// Copies the webcam tool's skeleton if it sent one in the last half second.
+bool GetNetworkSkeleton(float joints[][3]) {
+  std::lock_guard<std::mutex> lock(network_skeleton.mutex);
+  if (!network_skeleton.tracked ||
+      std::chrono::steady_clock::now() - network_skeleton.received >
+          std::chrono::milliseconds(500)) {
+    return false;
+  }
+  std::memcpy(joints, network_skeleton.joints, sizeof(network_skeleton.joints));
+  return true;
 }
 
 // Replaces the title's NuiSkeletonGetNextFrame(timeout_ms, frame): delivers a
@@ -319,7 +414,11 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
   StoreBE32(frame, 0x0C, 0);
   StoreVector(frame, 0x10, 0.0f, 1.0f, 0.0f, 0.8f);  // Floor clip plane.
   StoreVector(frame, 0x20, 0.0f, 1.0f, 0.0f, 0.0f);  // Normal to gravity.
-  if (cvars::nui_fake_skeleton) {
+  float joints[kSkeletonJointCount][3];
+  const bool from_webcam = GetNetworkSkeleton(joints);
+  if (from_webcam) {
+    FillSkeleton(frame + kSkeletonDataOffset, joints);
+  } else if (cvars::nui_fake_skeleton) {
     FillFakeSkeleton(frame + kSkeletonDataOffset, frame_number);
   }
   if (frame_number <= 3) {
@@ -346,6 +445,9 @@ void RegisterNuiOverrides() {
                                           NuiSkeletonGetNextFrameOverride,
                                           nullptr, nullptr));
     XELOGI("Kinect: answering NuiSkeletonGetNextFrame at {:08X}", address);
+    if (cvars::nui_skeleton_udp_port > 0) {
+      std::thread(SkeletonReceiverMain, cvars::nui_skeleton_udp_port).detach();
+    }
   });
 }
 

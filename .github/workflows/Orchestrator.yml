@@ -4,6 +4,8 @@ on:
   workflow_dispatch:
   push:
     paths-ignore:
+      - 'tools/kinect_webcam/**'
+      - '.github/workflows/KinectWebcam.yml'
       - '*.md'
       - 'docs/**'
       - 'LICENSE'
