@@ -10,9 +10,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 #include "xenia/base/cvar.h"
@@ -88,72 +88,89 @@ struct PendingFrameRead {
   uint32_t buffer;
 };
 
+// A completion routine call (request, status, bytes) the camera owes.
+struct PendingCompletion {
+  uint32_t request_ptr;
+  uint32_t completion_routine;
+  uint32_t status;
+  uint32_t bytes;
+};
+
 std::mutex fake_camera_mutex;
+std::condition_variable fake_camera_cond;
 std::deque<PendingFrameRead> fake_camera_reads;
-std::atomic<bool> fake_camera_pump_started{false};
+std::deque<PendingCompletion> fake_camera_completions;
+object_ref<XHostThread> fake_camera_thread;
 
-// Calls a request's completion routine (request, status, bytes) on the kernel
-// dispatch thread, as the camera driver would on completion.
-void CompleteCameraRequest(uint32_t request_ptr, uint32_t completion_routine,
-                           uint32_t status, uint32_t bytes) {
-  KernelState* state = kernel_state();
-  if (!state || !completion_routine) {
-    return;
-  }
-  state->Dispatch([request_ptr, completion_routine, status, bytes]() {
-    XThread* thread = XThread::GetCurrentThread();
-    if (!thread || !kernel_state()) {
-      return;
-    }
-    uint64_t args[] = {request_ptr, status, bytes};
-    kernel_state()->processor()->Execute(
-        thread->thread_state(), completion_routine, args, xe::countof(args));
-  });
-}
-
-// Fills and completes the oldest waiting read of each stream about 30 times a
-// second.
-void FakeCameraPump() {
+// The fake camera's thread. It lives in the title process, like the camera
+// driver's completions would appear to the title, and calls completion routines
+// there: owed ones at once, frame reads filled about 30 times a second.
+int FakeCameraMain() {
   using namespace std::chrono_literals;
+  XThread* thread = XThread::GetCurrentThread();
+  auto next_frame = std::chrono::steady_clock::now() + 33ms;
   uint32_t frame = 0;
-  while (kernel_state()) {
-    std::this_thread::sleep_for(33ms);
-    std::vector<PendingFrameRead> ready;
+  while (true) {
+    std::vector<PendingCompletion> calls;
     {
-      std::lock_guard<std::mutex> lock(fake_camera_mutex);
-      std::vector<uint32_t> served;
-      for (auto it = fake_camera_reads.begin();
-           it != fake_camera_reads.end();) {
-        if (std::find(served.begin(), served.end(), it->stream) ==
-            served.end()) {
+      std::unique_lock<std::mutex> lock(fake_camera_mutex);
+      fake_camera_cond.wait_until(
+          lock, next_frame, [] { return !fake_camera_completions.empty(); });
+      calls.assign(fake_camera_completions.begin(),
+                   fake_camera_completions.end());
+      fake_camera_completions.clear();
+      if (std::chrono::steady_clock::now() >= next_frame) {
+        next_frame += 33ms;
+        const uint32_t bytes =
+            static_cast<uint32_t>(cvars::nui_fake_frame_bytes);
+        std::vector<uint32_t> served;
+        for (auto it = fake_camera_reads.begin();
+             it != fake_camera_reads.end();) {
+          if (std::find(served.begin(), served.end(), it->stream) !=
+              served.end()) {
+            ++it;
+            continue;
+          }
           served.push_back(it->stream);
-          ready.push_back(*it);
+          // Stream 2 carries depth, the others color.
+          const uint8_t fill = static_cast<uint8_t>(
+              it->stream == 2 ? cvars::nui_fake_depth_byte
+                              : cvars::nui_fake_color_byte);
+          if (it->buffer) {
+            kernel_memory()->Fill(it->buffer, bytes, fill);
+          }
+          if (frame < 8) {
+            XELOGI("Kinect: fake camera frame on stream {} into {:08X}",
+                   it->stream, it->buffer);
+          }
+          calls.push_back({it->request_ptr, it->completion_routine, 0, bytes});
           it = fake_camera_reads.erase(it);
-        } else {
-          ++it;
+        }
+        if (!served.empty()) {
+          ++frame;
         }
       }
     }
-    const uint32_t bytes = static_cast<uint32_t>(cvars::nui_fake_frame_bytes);
-    for (const auto& read : ready) {
-      // Stream 2 carries depth, the others color.
-      const uint8_t fill =
-          static_cast<uint8_t>(read.stream == 2 ? cvars::nui_fake_depth_byte
-                                                : cvars::nui_fake_color_byte);
-      if (read.buffer && kernel_state()) {
-        kernel_memory()->Fill(read.buffer, bytes, fill);
-      }
-      if (frame < 8) {
-        XELOGI("Kinect: fake camera frame on stream {} into {:08X}",
-               read.stream, read.buffer);
-      }
-      CompleteCameraRequest(read.request_ptr, read.completion_routine, 0,
-                            bytes);
-    }
-    if (!ready.empty()) {
-      ++frame;
+    for (const auto& call : calls) {
+      uint64_t args[] = {call.request_ptr, call.status, call.bytes};
+      kernel_state()->processor()->Execute(thread->thread_state(),
+                                           call.completion_routine, args,
+                                           xe::countof(args));
     }
   }
+  return 0;
+}
+
+void StartFakeCamera() {
+  static std::once_flag started;
+  std::call_once(started, [] {
+    fake_camera_thread = object_ref<XHostThread>(
+        new XHostThread(kernel_state(), 64 * 1024, 0, FakeCameraMain,
+                        kernel_state()->GetTitleProcess()));
+    fake_camera_thread->set_can_debugger_suspend(true);
+    fake_camera_thread->set_name("Kinect Camera");
+    fake_camera_thread->Create();
+  });
 }
 
 }  // namespace
@@ -189,18 +206,18 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
 
   if (cvars::nui_fake_camera && result == 0) {
     const uint32_t completion_routine = request[5];
-    if (code == 5) {
-      {
-        std::lock_guard<std::mutex> lock(fake_camera_mutex);
+    {
+      std::lock_guard<std::mutex> lock(fake_camera_mutex);
+      if (code == 5) {
         fake_camera_reads.push_back(
             {request_ptr.value(), completion_routine, request[6], request[7]});
+      } else if (completion_routine) {
+        fake_camera_completions.push_back(
+            {request_ptr.value(), completion_routine, 0, 0});
       }
-      if (!fake_camera_pump_started.exchange(true)) {
-        std::thread(FakeCameraPump).detach();
-      }
-    } else if (completion_routine) {
-      CompleteCameraRequest(request_ptr.value(), completion_routine, 0, 0);
     }
+    fake_camera_cond.notify_all();
+    StartFakeCamera();
   }
   return result;
 }
