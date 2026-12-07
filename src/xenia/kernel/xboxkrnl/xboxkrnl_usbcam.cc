@@ -7,9 +7,16 @@
  ******************************************************************************
  */
 
+#include "xenia/base/cvar.h"
+#include "xenia/base/logging.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/xbox.h"
+
+DEFINE_int32(nui_pscam_result, 0,
+             "Kinect research: value PsCamDeviceRequest returns. Every call is "
+             "logged with its arguments.",
+             "Kinect");
 
 namespace xe {
 namespace kernel {
@@ -39,6 +46,17 @@ dword_result_t XUsbcamGetState_entry() {
   return static_cast<uint32_t>(XUsbCamState::CamNotConnected);
 }
 DECLARE_XBOXKRNL_EXPORT1(XUsbcamGetState, kNone, kStub);
+
+// The Kinect camera request channel. Kinect titles link the NUI runtime
+// statically; it talks to the camera through this export.
+dword_result_t PsCamDeviceRequest_entry(dword_t arg0, dword_t arg1,
+                                        dword_t arg2, dword_t arg3) {
+  XELOGI("Kinect: PsCamDeviceRequest({:08X}, {:08X}, {:08X}, {:08X}) -> {:08X}",
+         uint32_t(arg0), uint32_t(arg1), uint32_t(arg2), uint32_t(arg3),
+         uint32_t(cvars::nui_pscam_result));
+  return static_cast<uint32_t>(cvars::nui_pscam_result);
+}
+DECLARE_XBOXKRNL_EXPORT1(PsCamDeviceRequest, kNone, kStub);
 
 }  // namespace xboxkrnl
 }  // namespace kernel

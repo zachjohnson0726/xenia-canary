@@ -16,6 +16,21 @@
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/xbox.h"
 
+DEFINE_int32(nui_status_bits, -1,
+             "Kinect research: status_bits returned by XamNuiGetDeviceStatus. "
+             "-1, the default, reports whether Kinect Initialized is set.",
+             "Kinect");
+DEFINE_int32(nui_camera_status, 0,
+             "Kinect research: camera_status returned by "
+             "XamNuiGetDeviceStatus.",
+             "Kinect");
+DEFINE_int32(nui_tilt_status, 0,
+             "Kinect research: tilt_status returned by XamNuiGetDeviceStatus.",
+             "Kinect");
+DEFINE_int32(nui_mic_status, 0,
+             "Kinect research: mic_status returned by XamNuiGetDeviceStatus.",
+             "Kinect");
+
 namespace xe {
 namespace kernel {
 namespace xam {
@@ -62,7 +77,20 @@ dword_result_t XamNuiGetDeviceStatus_entry(
   const bool kinect_initialized = kernel_state()->nui()->NuiInitialized();
 
   status_ptr->status_bits = kinect_initialized;
-  return kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006;
+  if (cvars::nui_status_bits >= 0) {
+    status_ptr->status_bits = static_cast<uint32_t>(cvars::nui_status_bits);
+  }
+  status_ptr->camera_status = static_cast<uint32_t>(cvars::nui_camera_status);
+  status_ptr->tilt_status = static_cast<uint32_t>(cvars::nui_tilt_status);
+  status_ptr->mic_status = static_cast<uint32_t>(cvars::nui_mic_status);
+  const X_RESULT result = kinect_initialized ? X_ERROR_SUCCESS : 0xC0050006;
+  XELOGI(
+      "Kinect: XamNuiGetDeviceStatus -> {:08X} (camera {:08X}, tilt {:08X}, "
+      "mic {:08X}, bits {:08X})",
+      result, uint32_t(status_ptr->camera_status),
+      uint32_t(status_ptr->tilt_status), uint32_t(status_ptr->mic_status),
+      uint32_t(status_ptr->status_bits));
+  return result;
 }
 DECLARE_XAM_EXPORT1(XamNuiGetDeviceStatus, kNone, kStub);
 
