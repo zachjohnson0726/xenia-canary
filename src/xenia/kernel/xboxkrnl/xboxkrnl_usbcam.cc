@@ -40,6 +40,14 @@ DEFINE_int32(nui_fake_color_byte, 0x80,
 DEFINE_int32(nui_fake_depth_byte, 0x00,
              "Kinect research: byte the fake camera fills depth frames with.",
              "Kinect");
+DEFINE_int32(nui_fake_depth_value, -1,
+             "Kinect research: 16-bit value the fake camera fills every depth "
+             "pixel with, or -1 to use nui_fake_depth_byte for every byte.",
+             "Kinect");
+DEFINE_bool(nui_fake_depth_little_endian, false,
+            "Kinect research: store nui_fake_depth_value little-endian "
+            "instead of big-endian.",
+            "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
@@ -137,7 +145,23 @@ int FakeCameraMain() {
               it->stream == 2 ? cvars::nui_fake_depth_byte
                               : cvars::nui_fake_color_byte);
           if (it->buffer) {
-            kernel_memory()->Fill(it->buffer, bytes, fill);
+            if (it->stream == 2 && cvars::nui_fake_depth_value >= 0) {
+              const uint16_t value =
+                  static_cast<uint16_t>(cvars::nui_fake_depth_value);
+              const uint8_t pair[2] = {
+                  static_cast<uint8_t>(
+                      cvars::nui_fake_depth_little_endian ? value : value >> 8),
+                  static_cast<uint8_t>(cvars::nui_fake_depth_little_endian
+                                           ? value >> 8
+                                           : value)};
+              uint8_t* pixels = kernel_memory()->TranslateVirtual(it->buffer);
+              for (uint32_t i = 0; i + 1 < bytes; i += 2) {
+                pixels[i] = pair[0];
+                pixels[i + 1] = pair[1];
+              }
+            } else {
+              kernel_memory()->Fill(it->buffer, bytes, fill);
+            }
           }
           if (frame < 8) {
             XELOGI("Kinect: fake camera frame on stream {} into {:08X}",
