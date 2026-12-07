@@ -12,6 +12,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -109,6 +110,11 @@ class Processor {
   Function* DefineBuiltin(const std::string_view name,
                           BuiltinFunction::Handler handler, void* arg0,
                           void* arg1);
+
+  // Replaces the guest function at address with a builtin: functions compiled
+  // after this call the builtin and return instead of running guest code.
+  void OverrideGuestFunction(uint32_t address, Function* builtin);
+  Function* GetGuestFunctionOverride(uint32_t address);
 
   Function* QueryFunction(uint32_t address);
   std::vector<Function*> FindFunctionsWithAddress(uint32_t address);
@@ -279,6 +285,8 @@ class Processor {
   // Maps thread ID to state. Updated on thread create, and threads are never
   // removed. Must be guarded with the global lock.
   std::map<uint32_t, std::unique_ptr<ThreadDebugInfo>> thread_debug_infos_;
+  std::mutex guest_function_overrides_mutex_;
+  std::map<uint32_t, Function*> guest_function_overrides_;
 
   // TODO(benvanik): cleanup/change structures.
   std::vector<Breakpoint*> breakpoints_;

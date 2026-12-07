@@ -158,6 +158,13 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     // Stash instruction offset. It's either the SOURCE_OFFSET or the COMMENT.
     instr_offset_list_[offset] = first_instr;
 
+    if (offset == 0) {
+      if (Function* override_function =
+              frontend_->processor()->GetGuestFunctionOverride(start_address)) {
+        CallExtern(override_function);
+        Return();
+      }
+    }
     if (frontend_->ShouldTraceGuestEntry(start_address)) {
       if (offset == 0) {
         StoreContext(offsetof(PPCContext, scratch),

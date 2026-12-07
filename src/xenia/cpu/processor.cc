@@ -240,6 +240,17 @@ Function* Processor::DefineBuiltin(const std::string_view name,
   return function;
 }
 
+void Processor::OverrideGuestFunction(uint32_t address, Function* builtin) {
+  std::lock_guard<std::mutex> lock(guest_function_overrides_mutex_);
+  guest_function_overrides_[address] = builtin;
+}
+
+Function* Processor::GetGuestFunctionOverride(uint32_t address) {
+  std::lock_guard<std::mutex> lock(guest_function_overrides_mutex_);
+  auto it = guest_function_overrides_.find(address);
+  return it == guest_function_overrides_.end() ? nullptr : it->second;
+}
+
 Function* Processor::QueryFunction(uint32_t address) {
   auto entry = entry_table_.Get(address);
   if (!entry) {

@@ -10,13 +10,20 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
+#include "xenia/base/memory.h"
+#include "xenia/base/string_util.h"
+#include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
@@ -47,6 +54,15 @@ DEFINE_int32(nui_fake_depth_value, -1,
 DEFINE_bool(nui_fake_depth_little_endian, false,
             "Kinect research: store nui_fake_depth_value little-endian "
             "instead of big-endian.",
+            "Kinect");
+DEFINE_string(nui_skeleton_function, "",
+              "Kinect research: guest address of the title's "
+              "NuiSkeletonGetNextFrame (hex, e.g. 82D26768 for Kinect "
+              "Adventures). Xenia then answers it itself.",
+              "Kinect");
+DEFINE_bool(nui_fake_skeleton, false,
+            "Kinect research: with nui_skeleton_function, report one tracked "
+            "player standing about 2 m away and waving.",
             "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
@@ -199,6 +215,142 @@ void StartFakeCamera() {
 
 }  // namespace
 
+namespace {
+
+// NUI_SKELETON_FRAME as the title sees it: a 0x30 byte header followed by six
+// 0x1C0 byte NUI_SKELETON_DATA, big-endian.
+constexpr uint32_t kSkeletonFrameSize = 0xAB0;
+constexpr uint32_t kSkeletonDataOffset = 0x30;
+constexpr uint32_t kSkeletonDataSize = 0x1C0;
+constexpr uint32_t kSkeletonJointCount = 20;
+
+void StoreBE32(uint8_t* base, uint32_t offset, uint32_t value) {
+  xe::store_and_swap<uint32_t>(base + offset, value);
+}
+void StoreBEFloat(uint8_t* base, uint32_t offset, float value) {
+  xe::store_and_swap<float>(base + offset, value);
+}
+void StoreVector(uint8_t* base, uint32_t offset, float x, float y, float z,
+                 float w) {
+  StoreBEFloat(base, offset + 0, x);
+  StoreBEFloat(base, offset + 4, y);
+  StoreBEFloat(base, offset + 8, z);
+  StoreBEFloat(base, offset + 12, w);
+}
+
+// A player standing about 2.2 m from the sensor, one hand raised and waving,
+// in skeleton space (meters; y up, z away from the sensor).
+void FillFakeSkeleton(uint8_t* skeleton, uint32_t frame_number) {
+  const float wave = 0.12f * std::sin(frame_number * 0.25f);
+  const float z = 2.2f;
+  static const float kJoints[kSkeletonJointCount][3] = {
+      {0.0f, 0.05f, 0.0f},      // Hip center.
+      {0.0f, 0.15f, 0.0f},      // Spine.
+      {0.0f, 0.55f, 0.0f},      // Shoulder center.
+      {0.0f, 0.75f, 0.0f},      // Head.
+      {-0.18f, 0.50f, 0.0f},    // Shoulder left.
+      {-0.25f, 0.25f, 0.0f},    // Elbow left.
+      {-0.28f, 0.02f, 0.0f},    // Wrist left.
+      {-0.29f, -0.05f, 0.0f},   // Hand left.
+      {0.18f, 0.50f, 0.0f},     // Shoulder right.
+      {0.32f, 0.62f, 0.0f},     // Elbow right.
+      {0.35f, 0.86f, 0.0f},     // Wrist right (waves).
+      {0.37f, 0.94f, 0.0f},     // Hand right (waves).
+      {-0.10f, -0.02f, 0.0f},   // Hip left.
+      {-0.11f, -0.40f, 0.0f},   // Knee left.
+      {-0.11f, -0.75f, 0.0f},   // Ankle left.
+      {-0.11f, -0.80f, -0.1f},  // Foot left.
+      {0.10f, -0.02f, 0.0f},    // Hip right.
+      {0.11f, -0.40f, 0.0f},    // Knee right.
+      {0.11f, -0.75f, 0.0f},    // Ankle right.
+      {0.11f, -0.80f, -0.1f},   // Foot right.
+  };
+  StoreBE32(skeleton, 0x00, 2);           // NUI_SKELETON_TRACKED.
+  StoreBE32(skeleton, 0x04, 1);           // Tracking ID.
+  StoreBE32(skeleton, 0x08, 0xFFFFFFFF);  // Enrollment index: none.
+  StoreBE32(skeleton, 0x0C, 0xFF);        // User index: none.
+  StoreVector(skeleton, 0x10, kJoints[0][0], kJoints[0][1], z, 1.0f);
+  for (uint32_t i = 0; i < kSkeletonJointCount; ++i) {
+    float x = kJoints[i][0];
+    if (i == 10 || i == 11) {
+      x += wave;
+    }
+    StoreVector(skeleton, 0x20 + i * 16, x, kJoints[i][1], z + kJoints[i][2],
+                1.0f);
+    StoreBE32(skeleton, 0x160 + i * 4, 2);  // Joint tracked.
+  }
+}
+
+// Replaces the title's NuiSkeletonGetNextFrame(timeout_ms, frame): delivers a
+// frame about every 33 ms, waiting up to the timeout for the next one.
+void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
+                                     void* arg0, void* arg1) {
+  using namespace std::chrono;
+  static std::mutex mutex;
+  static steady_clock::time_point last_frame;
+  static uint32_t frame_number = 0;
+
+  const uint32_t timeout_ms = static_cast<uint32_t>(ppc_context->r[3]);
+  const uint32_t frame_ptr = static_cast<uint32_t>(ppc_context->r[4]);
+  if (!frame_ptr) {
+    ppc_context->r[3] = 0x80070057;  // E_INVALIDARG.
+    return;
+  }
+  std::unique_lock<std::mutex> lock(mutex);
+  const auto next_frame = last_frame + milliseconds(33);
+  auto now = steady_clock::now();
+  if (now < next_frame) {
+    if (timeout_ms != 0xFFFFFFFF &&
+        now + milliseconds(timeout_ms) < next_frame) {
+      ppc_context->r[3] = 0x8000000A;  // E_PENDING: no frame in time.
+      return;
+    }
+    std::this_thread::sleep_until(next_frame);
+    now = steady_clock::now();
+  }
+  last_frame = now;
+  ++frame_number;
+
+  uint8_t* frame = kernel_memory()->TranslateVirtual<uint8_t*>(frame_ptr);
+  std::memset(frame, 0, kSkeletonFrameSize);
+  const uint64_t timestamp_ms = uint64_t(frame_number) * 33;
+  xe::store_and_swap<uint64_t>(frame + 0x00, timestamp_ms);
+  StoreBE32(frame, 0x08, frame_number);
+  StoreBE32(frame, 0x0C, 0);
+  StoreVector(frame, 0x10, 0.0f, 1.0f, 0.0f, 0.8f);  // Floor clip plane.
+  StoreVector(frame, 0x20, 0.0f, 1.0f, 0.0f, 0.0f);  // Normal to gravity.
+  if (cvars::nui_fake_skeleton) {
+    FillFakeSkeleton(frame + kSkeletonDataOffset, frame_number);
+  }
+  if (frame_number <= 3) {
+    XELOGI("Kinect: skeleton frame {} into {:08X}{}", frame_number, frame_ptr,
+           cvars::nui_fake_skeleton ? " (fake player)" : "");
+  }
+  ppc_context->r[3] = 0;  // S_OK.
+}
+
+void RegisterNuiOverrides() {
+  static std::once_flag registered;
+  std::call_once(registered, [] {
+    if (cvars::nui_skeleton_function.empty()) {
+      return;
+    }
+    const uint32_t address = static_cast<uint32_t>(
+        std::strtoul(cvars::nui_skeleton_function.c_str(), nullptr, 16));
+    if (!address) {
+      return;
+    }
+    auto processor = kernel_state()->processor();
+    processor->OverrideGuestFunction(
+        address, processor->DefineBuiltin("NuiSkeletonGetNextFrame",
+                                          NuiSkeletonGetNextFrameOverride,
+                                          nullptr, nullptr));
+    XELOGI("Kinect: answering NuiSkeletonGetNextFrame at {:08X}", address);
+  });
+}
+
+}  // namespace
+
 // The Kinect camera request channel. Kinect titles link the NUI runtime
 // statically; it talks to the camera through this export. Its one argument is
 // a request block: word 0 is the request code, word 5 an optional completion
@@ -211,6 +363,7 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
   if (!request) {
     return X_STATUS_INVALID_PARAMETER;
   }
+  RegisterNuiOverrides();
   const uint32_t code = request[0];
   if (code == 0) {
     if (cvars::nui_pscam_state >= 0) {
