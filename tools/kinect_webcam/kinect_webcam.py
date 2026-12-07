@@ -8,7 +8,7 @@ skeleton when [Kinect] nui_skeleton_udp_port matches --port.
 Packet (little-endian): b"KNCT", u32 version (1), u32 flags (bit 0: tracked),
 then 20 x (x, y, z) float32.
 
-Keys in the preview window: Q or Esc quits, M flips left/right.
+Keys in the preview window: Q or Esc quits, M flips left/right, C tries the next camera.
 """
 
 import argparse
@@ -84,6 +84,17 @@ def estimate_distance(image_landmarks, world, frame_width, fov_degrees):
     return focal * width_m / width_px
 
 
+def open_camera(index):
+    capture = cv2.VideoCapture(index, cv2.CAP_DSHOW)
+    if not capture.isOpened():
+        capture = cv2.VideoCapture(index)
+    if not capture.isOpened():
+        return None
+    capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    return capture
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -110,13 +121,10 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     target = ("127.0.0.1", args.port)
 
-    capture = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
-    if not capture.isOpened():
-        capture = cv2.VideoCapture(args.camera)
-    capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    if not capture.isOpened():
-        print(f"Could not open webcam {args.camera}. Try --camera 1.")
+    camera = args.camera
+    capture = open_camera(camera)
+    if capture is None:
+        print(f"Could not open webcam {camera}. Try --camera 1.")
         return 1
 
     pose = mp.solutions.pose.Pose(model_complexity=1, smooth_landmarks=True,
@@ -180,19 +188,31 @@ def main():
             if result.pose_landmarks:
                 drawing.draw_landmarks(preview, result.pose_landmarks,
                                        mp.solutions.pose.POSE_CONNECTIONS)
+            # Flip before drawing text so the text reads normally.
+            preview = cv2.flip(preview, 1)
             status = "TRACKED" if tracked else "no player"
             color = (0, 200, 0) if tracked else (0, 0, 255)
-            cv2.putText(preview, f"{status}  {distance:.1f} m  {fps:.0f} fps  port {args.port}"
+            cv2.putText(preview, f"{status}  camera {camera}  {distance:.1f} m  {fps:.0f} fps"
                         f"{'  mirrored' if mirror else ''}",
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-            cv2.putText(preview, "Q/Esc: quit   M: flip left/right", (10, height - 12),
+            cv2.putText(preview, "Q/Esc: quit   M: flip left/right   C: next camera", (10, height - 12),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-            cv2.imshow("Kinect webcam -> Xenia", cv2.flip(preview, 1))
+            cv2.imshow("Kinect webcam -> Xenia", preview)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
                 break
             if key == ord("m"):
                 mirror = not mirror
+            if key == ord("c"):
+                # Try the next camera numbers until one opens.
+                for step in range(1, 6):
+                    candidate = (camera + step) % 6
+                    new_capture = open_camera(candidate)
+                    if new_capture is not None:
+                        capture.release()
+                        capture, camera = new_capture, candidate
+                        print(f"Switched to camera {camera}")
+                        break
 
     capture.release()
     cv2.destroyAllWindows()
