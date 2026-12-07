@@ -164,7 +164,18 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
                      LoadConstantUint64(start_address));
         CallExtern(frontend_->builtins()->trace_guest_entry);
       }
-      if (code == 0x4E800020) {  // blr
+      // Returns: a plain blr, or an unconditional b out of the function (a
+      // tail call, usually to a register restore helper that returns).
+      bool is_return = code == 0x4E800020;  // blr
+      if ((code >> 26) == 18 && !(code & 3)) {
+        int32_t displacement = static_cast<int32_t>(code & 0x03FFFFFC);
+        if (displacement & 0x02000000) {
+          displacement -= 0x04000000;
+        }
+        const uint32_t target = address + displacement;
+        is_return = target < start_address || target > end_address;
+      }
+      if (is_return) {
         StoreContext(offsetof(PPCContext, scratch),
                      LoadConstantUint64(start_address));
         CallExtern(frontend_->builtins()->trace_guest_return);
