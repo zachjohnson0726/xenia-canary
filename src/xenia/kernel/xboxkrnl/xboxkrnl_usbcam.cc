@@ -13,6 +13,10 @@
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/xbox.h"
 
+DEFINE_int32(nui_pscam_state, -1,
+             "Kinect research: camera state PsCamDeviceRequest reports for "
+             "request 0. -1, the default, leaves the state untouched.",
+             "Kinect");
 DEFINE_int32(nui_pscam_result, 0,
              "Kinect research: value PsCamDeviceRequest returns. Every call is "
              "logged with its arguments.",
@@ -48,13 +52,26 @@ dword_result_t XUsbcamGetState_entry() {
 DECLARE_XBOXKRNL_EXPORT1(XUsbcamGetState, kNone, kStub);
 
 // The Kinect camera request channel. Kinect titles link the NUI runtime
-// statically; it talks to the camera through this export.
-dword_result_t PsCamDeviceRequest_entry(dword_t arg0, dword_t arg1,
-                                        dword_t arg2, dword_t arg3) {
-  XELOGI("Kinect: PsCamDeviceRequest({:08X}, {:08X}, {:08X}, {:08X}) -> {:08X}",
-         uint32_t(arg0), uint32_t(arg1), uint32_t(arg2), uint32_t(arg3),
-         uint32_t(cvars::nui_pscam_result));
-  return static_cast<uint32_t>(cvars::nui_pscam_result);
+// statically; it talks to the camera through this export. Its one argument is
+// a request block whose first word is the request code; request 0 asks for
+// the camera state, which comes back in the second word.
+dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
+  auto request =
+      kernel_memory()->TranslateVirtual<xe::be<uint32_t>*>(request_ptr.value());
+  const uint32_t code = request ? uint32_t(request[0]) : 0xFFFFFFFF;
+  if (request && code == 0 && cvars::nui_pscam_state >= 0) {
+    request[1] = static_cast<uint32_t>(cvars::nui_pscam_state);
+  }
+  const uint32_t result = static_cast<uint32_t>(cvars::nui_pscam_result);
+  if (request) {
+    XELOGI(
+        "Kinect: PsCamDeviceRequest({:08X}) code {:02X} -> {:08X}, block "
+        "{:08X} {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
+        request_ptr.value(), code, result, uint32_t(request[1]),
+        uint32_t(request[2]), uint32_t(request[3]), uint32_t(request[4]),
+        uint32_t(request[5]), uint32_t(request[6]), uint32_t(request[7]));
+  }
+  return result;
 }
 DECLARE_XBOXKRNL_EXPORT1(PsCamDeviceRequest, kNone, kStub);
 
