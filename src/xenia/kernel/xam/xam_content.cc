@@ -7,6 +7,11 @@
  ******************************************************************************
  */
 
+#include <filesystem>
+#include <span>
+#include <vector>
+
+#include "xenia/base/filesystem.h"
 #include "xenia/base/logging.h"
 #include "xenia/base/math.h"
 #include "xenia/base/string_util.h"
@@ -23,6 +28,8 @@
 #include "xenia/kernel/xenumerator.h"
 #include "xenia/ui/imgui_drawer.h"
 #include "xenia/vfs/devices/stfs_xbox.h"
+#include "xenia/vfs/entry.h"
+#include "xenia/vfs/file.h"
 #include "xenia/xbox.h"
 
 DEFINE_int32(
@@ -514,14 +521,84 @@ dword_result_t XamContentCreateInternal_entry(
 }
 DECLARE_XAM_EXPORT1(XamContentCreateInternal, kContent, kImplemented);
 
+// Copies a guest file (which may live inside a disc image) to the host cache,
+// so it can be opened as a content package. Returns an empty path on failure.
+static std::filesystem::path CopyGuestFileToHostCache(
+    const std::string_view guest_path) {
+  vfs::Entry* entry = kernel_state()->file_system()->ResolvePath(guest_path);
+  if (!entry) {
+    return {};
+  }
+  const std::filesystem::path cache_folder =
+      kernel_state()->emulator()->cache_root() / "content_files" /
+      fmt::format("{:08X}", kernel_state()->title_id());
+  const std::filesystem::path host_path = cache_folder / entry->name();
+
+  std::error_code error;
+  if (std::filesystem::exists(host_path, error) &&
+      std::filesystem::file_size(host_path, error) == entry->size()) {
+    return host_path;
+  }
+  std::filesystem::create_directories(cache_folder, error);
+
+  vfs::File* file = nullptr;
+  if (XFAILED(entry->Open(vfs::FileAccess::kGenericRead, &file))) {
+    return {};
+  }
+  std::vector<uint8_t> buffer(entry->size());
+  size_t bytes_read = 0;
+  const X_STATUS read_result = file->ReadSync(
+      std::span<uint8_t>(buffer.data(), buffer.size()), 0, &bytes_read);
+  file->Destroy();
+  if (XFAILED(read_result) || bytes_read != buffer.size()) {
+    return {};
+  }
+
+  FILE* host_file = xe::filesystem::OpenFile(host_path, "wb");
+  if (!host_file) {
+    return {};
+  }
+  const size_t written = fwrite(buffer.data(), 1, buffer.size(), host_file);
+  fclose(host_file);
+  if (written != buffer.size()) {
+    std::filesystem::remove(host_path, error);
+    return {};
+  }
+  return host_path;
+}
+
+// Mounts a content package file (CON/LIVE/PIRS) given by path, such as
+// "game:\\Database.xmplr", under root_name. Kinect titles open their tracking
+// databases this way.
 dword_result_t XamContentOpenFile_entry(
     dword_t user_index, lpstring_t root_name, lpstring_t path, dword_t flags,
     lpdword_t disposition_ptr, lpdword_t license_mask_ptr,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
-  // TODO(gibbed): arguments assumed based on XamContentCreate.
-  return X_ERROR_FILE_NOT_FOUND;
+  // Arguments assumed based on XamContentCreate.
+  X_RESULT result = X_ERROR_FILE_NOT_FOUND;
+  const std::string guest_path(path.value());
+  const std::string root(root_name.value());
+
+  const std::filesystem::path host_path = CopyGuestFileToHostCache(guest_path);
+  if (!host_path.empty() &&
+      kernel_state()->content_manager()->OpenAndMountPackage(host_path, root)) {
+    result = X_ERROR_SUCCESS;
+  }
+  XELOGI("XamContentOpenFile({}, {}) -> {:08X}", root, guest_path, result);
+
+  if (disposition_ptr) {
+    *disposition_ptr = XSUCCEEDED(result) ? 2 : 0;  // Opened.
+  }
+  if (license_mask_ptr && XSUCCEEDED(result)) {
+    *license_mask_ptr = 0;
+  }
+  if (overlapped_ptr) {
+    kernel_state()->CompleteOverlappedImmediate(overlapped_ptr, result);
+    return X_ERROR_IO_PENDING;
+  }
+  return result;
 }
-DECLARE_XAM_EXPORT1(XamContentOpenFile, kContent, kStub);
+DECLARE_XAM_EXPORT1(XamContentOpenFile, kContent, kImplemented);
 
 dword_result_t XamContentFlush_entry(lpstring_t root_name,
                                      pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
