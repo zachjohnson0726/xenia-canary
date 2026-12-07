@@ -11,6 +11,8 @@
 #define XENIA_CPU_PPC_PPC_FRONTEND_H_
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "xenia/base/type_pool.h"
 #include "xenia/cpu/function.h"
@@ -34,6 +36,7 @@ struct PPCBuiltins {
   Function* enter_global_lock;
   Function* leave_global_lock;
   Function* syscall_handler;
+  Function* trace_guest_entry;
 };
 
 class PPCFrontend {
@@ -48,11 +51,15 @@ class PPCFrontend {
   PPCBuiltins* builtins() { return &builtins_; }
 
   bool DeclareFunction(GuestFunction* function);
+  // Whether entries into the guest function at this address are logged
+  // (trace_guest_functions).
+  bool ShouldTraceGuestEntry(uint32_t address) const;
   bool DefineFunction(GuestFunction* function, uint32_t debug_info_flags);
 
  private:
   Processor* processor_;
   PPCBuiltins builtins_ = {0};
+  std::vector<std::pair<uint32_t, uint32_t>> trace_guest_ranges_;
   TypePool<PPCTranslator, PPCFrontend*> translator_pool_;
 };
 // Checks the state of the global lock and sets scratch to the current MSR

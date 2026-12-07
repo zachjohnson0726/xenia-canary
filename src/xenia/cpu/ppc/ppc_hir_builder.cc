@@ -158,6 +158,12 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     // Stash instruction offset. It's either the SOURCE_OFFSET or the COMMENT.
     instr_offset_list_[offset] = first_instr;
 
+    if (offset == 0 && frontend_->ShouldTraceGuestEntry(start_address)) {
+      StoreContext(offsetof(PPCContext, scratch),
+                   LoadConstantUint64(start_address));
+      CallExtern(frontend_->builtins()->trace_guest_entry);
+    }
+
     if (opcode == PPCOpcode::kInvalid) {
       XELOGE("Invalid instruction {:08X} {:08X}", address, code);
       Comment("INVALID!");
