@@ -37,6 +37,7 @@ struct PPCBuiltins {
   Function* leave_global_lock;
   Function* syscall_handler;
   Function* trace_guest_entry;
+  Function* trace_guest_return;
 };
 
 class PPCFrontend {

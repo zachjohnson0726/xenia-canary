@@ -27,7 +27,8 @@
 
 DEFINE_string(trace_guest_functions, "",
               "Research aid: guest functions whose entry is logged with the "
-              "caller and r3-r6, as a comma separated list of addresses or "
+              "caller and r3-r6, and whose returns are logged with r3, as a "
+              "comma separated list of addresses or "
               "start-end ranges, e.g. \"82D10000-82D40000,82B79AE8\".",
               "CPU");
 DEFINE_int32(trace_guest_functions_max_hits, 3,
@@ -131,6 +132,25 @@ void TraceGuestEntry(PPCContext* ppc_context, void* arg0, void* arg1) {
       static_cast<uint32_t>(ppc_context->r[6]));
 }
 
+// Logs a traced guest function returning (at an unconditional blr) with r3.
+// The function's address is passed in scratch.
+void TraceGuestReturn(PPCContext* ppc_context, void* arg0, void* arg1) {
+  static std::mutex hits_mutex;
+  static std::unordered_map<uint32_t, int32_t> hits;
+  const uint32_t address = static_cast<uint32_t>(ppc_context->scratch);
+  int32_t hit;
+  {
+    std::lock_guard<std::mutex> lock(hits_mutex);
+    hit = ++hits[address];
+  }
+  if (hit > cvars::trace_guest_functions_max_hits) {
+    return;
+  }
+  XELOGI("Trace: {:08X} return {} r3={:08X} to {:08X}", address, hit,
+         static_cast<uint32_t>(ppc_context->r[3]),
+         static_cast<uint32_t>(ppc_context->lr));
+}
+
 bool PPCFrontend::ShouldTraceGuestEntry(uint32_t address) const {
   for (const auto& range : trace_guest_ranges_) {
     if (address >= range.first && address <= range.second) {
@@ -158,6 +178,8 @@ bool PPCFrontend::Initialize() {
   }
   builtins_.trace_guest_entry = processor_->DefineBuiltin(
       "TraceGuestEntry", TraceGuestEntry, nullptr, nullptr);
+  builtins_.trace_guest_return = processor_->DefineBuiltin(
+      "TraceGuestReturn", TraceGuestReturn, nullptr, nullptr);
 
   void* arg0 = reinterpret_cast<void*>(&xe::global_critical_region::mutex());
   void* arg1 = reinterpret_cast<void*>(&builtins_.global_lock_count);

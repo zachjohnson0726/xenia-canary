@@ -158,10 +158,17 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
     // Stash instruction offset. It's either the SOURCE_OFFSET or the COMMENT.
     instr_offset_list_[offset] = first_instr;
 
-    if (offset == 0 && frontend_->ShouldTraceGuestEntry(start_address)) {
-      StoreContext(offsetof(PPCContext, scratch),
-                   LoadConstantUint64(start_address));
-      CallExtern(frontend_->builtins()->trace_guest_entry);
+    if (frontend_->ShouldTraceGuestEntry(start_address)) {
+      if (offset == 0) {
+        StoreContext(offsetof(PPCContext, scratch),
+                     LoadConstantUint64(start_address));
+        CallExtern(frontend_->builtins()->trace_guest_entry);
+      }
+      if (code == 0x4E800020) {  // blr
+        StoreContext(offsetof(PPCContext, scratch),
+                     LoadConstantUint64(start_address));
+        CallExtern(frontend_->builtins()->trace_guest_return);
+      }
     }
 
     if (opcode == PPCOpcode::kInvalid) {

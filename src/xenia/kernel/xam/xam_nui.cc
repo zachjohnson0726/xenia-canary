@@ -7,6 +7,9 @@
  ******************************************************************************
  */
 
+#include <cstddef>
+#include <cstring>
+
 #include "xenia/base/logging.h"
 #include "xenia/emulator.h"
 #include "xenia/kernel/kernel_flags.h"
@@ -15,6 +18,8 @@
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/xbox.h"
+
+DECLARE_bool(nui_fake_camera);
 
 DEFINE_int32(nui_status_bits, -1,
              "Kinect research: status_bits returned by XamNuiGetDeviceStatus. "
@@ -164,10 +169,43 @@ dword_result_t XamNuiCameraTiltGetStatus_entry(
       tilt_status->signature != make_fourcc("XtSs")) {
     return X_E_FAIL;
   }
+  if (cvars::nui_fake_camera) {
+    // A level sensor at rest: gravity straight down, the motor idle.
+    std::memset(
+        &tilt_status->unknown_08, 0,
+        sizeof(X_NUI_TILT_STATUS) - offsetof(X_NUI_TILT_STATUS, unknown_08));
+    tilt_status->gravity_long_avg[0] = 0;
+    tilt_status->gravity_long_avg[1] = -819;
+    tilt_status->gravity_long_avg[2] = 0;
+    return X_ERROR_SUCCESS;
+  }
   // TODO(knuckleslee): Report the Kinect accelerometer and motor status.
   return X_E_FAIL;
 }
 DECLARE_XAM_EXPORT1(XamNuiCameraTiltGetStatus, kNone, kStub);
+
+// Kinect research: with the fake camera the tilt motor accepts every request.
+dword_result_t XamNuiCameraElevationSetAngle_entry(dword_t angle, dword_t unk) {
+  XELOGI("Kinect: XamNuiCameraElevationSetAngle({}, {:08X})", int32_t(angle),
+         uint32_t(unk));
+  return cvars::nui_fake_camera ? X_ERROR_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationSetAngle, kNone, kStub);
+
+dword_result_t XamNuiCameraElevationStopMovement_entry() {
+  return cvars::nui_fake_camera ? X_ERROR_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraElevationStopMovement, kNone, kStub);
+
+dword_result_t XamNuiCameraRememberFloor_entry(dword_t unk1, dword_t unk2) {
+  return cvars::nui_fake_camera ? X_ERROR_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraRememberFloor, kNone, kStub);
+
+dword_result_t XamNuiCameraTiltReportStatus_entry(dword_t unk1, dword_t unk2) {
+  return cvars::nui_fake_camera ? X_ERROR_SUCCESS : X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiCameraTiltReportStatus, kNone, kStub);
 
 dword_result_t XamNuiCameraElevationGetAngle_entry(lpdword_t elevation_angle,
                                                    lpdword_t camera_moving) {
@@ -182,7 +220,9 @@ dword_result_t XamNuiCameraElevationGetAngle_entry(lpdword_t elevation_angle,
     *camera_moving =
         tilt_status.flags & (X_TILT_STATUS_FLAGS::TILT_STATUS_UNK1 |
                              X_TILT_STATUS_FLAGS::TILT_STATUS_UNK2);  // moving
-    result = X_E_FAIL;  // until implementation improves
+    result = cvars::nui_fake_camera ? X_ERROR_SUCCESS
+                                    : X_E_FAIL;  // until implementation
+                                                 // improves
   }
   return result;
 }
@@ -216,7 +256,7 @@ dword_result_t XamNuiCameraSetFlags_entry(qword_t unk1, dword_t unk2) {
       return result;
     }
     // TODO(knuckleslee): Apply the flags once their meaning is known.
-    return X_E_FAIL;  // until implementation improves
+    return cvars::nui_fake_camera ? X_ERROR_SUCCESS : X_E_FAIL;
   }
   if (controller_type == 2) {
     return X_ERROR_SUCCESS;
