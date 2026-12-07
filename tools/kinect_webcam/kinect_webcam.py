@@ -97,7 +97,15 @@ def main():
                         help="fixed distance to the player in meters (default: estimate)")
     parser.add_argument("--mirror", action="store_true", help="flip left and right")
     parser.add_argument("--no-preview", action="store_true", help="don't show the preview window")
+    parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    if args.self_test:
+        # Loads the pose model on a blank frame so a broken build fails in CI.
+        with mp.solutions.pose.Pose(model_complexity=1) as test_pose:
+            test_pose.process(np.zeros((480, 640, 3), dtype=np.uint8))
+        print("self-test ok")
+        return 0
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     target = ("127.0.0.1", args.port)

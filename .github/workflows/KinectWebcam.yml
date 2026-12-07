@@ -28,11 +28,13 @@ jobs:
       - name: Build executable
         run: >-
           pyinstaller --noconfirm --onefile --name kinect_webcam
-          --collect-data mediapipe --collect-binaries mediapipe
+          --collect-data mediapipe --collect-binaries mediapipe --exclude-module jax --exclude-module jaxlib
           tools/kinect_webcam/kinect_webcam.py
 
       - name: Smoke test
-        run: dist\kinect_webcam.exe --help
+        run: |
+          dist\kinect_webcam.exe --help
+          dist\kinect_webcam.exe --self-test
 
       - name: Upload kinect_webcam.exe
         uses: actions/upload-artifact@v4
