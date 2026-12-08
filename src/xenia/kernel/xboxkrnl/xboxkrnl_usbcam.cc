@@ -910,6 +910,8 @@ void NuiImageStreamOpenReturn(cpu::ppc::PPCContext* ppc_context, void*, void*) {
       fetch.size_2d.width = stream.width - 1;
       fetch.size_2d.height = stream.height - 1;
       fetch.swizzle = 0x688;  // XYZW.
+      // Integer: D3DFMT 0x1A220058, which NUI's hand pointer checks for.
+      fetch.num_format = 1;
       fetch.dimension = gpu::xenos::DataDimension::k2DOrStacked;
       const uint32_t dwords[6] = {fetch.dword_0, fetch.dword_1, fetch.dword_2,
                                   fetch.dword_3, fetch.dword_4, fetch.dword_5};
