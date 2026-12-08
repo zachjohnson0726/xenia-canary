@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -26,6 +27,7 @@
 #include "xenia/base/string_util.h"
 #include "xenia/cpu/ppc/ppc_context.h"
 #include "xenia/cpu/processor.h"
+#include "xenia/gpu/xenos.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
@@ -123,6 +125,23 @@ DEFINE_string(nui_image_frame_function, "",
               "Season Two). Xenia then draws the player from the skeleton, "
               "with player index 1, into every depth frame it returns.",
               "Kinect");
+DEFINE_bool(
+    nui_synthesize_depth_frames, false,
+    "Kinect research: answer the title's NuiImageStreamGetNextFrame "
+    "(nui_image_frame_function) with depth frames Xenia makes from the "
+    "skeleton, for titles whose NUI never finishes a camera frame. Needs "
+    "nui_image_stream_open_function and nui_image_release_function.",
+    "Kinect");
+DEFINE_string(nui_image_stream_open_function, "",
+              "Kinect research: guest address of the title's NuiImageStreamOpen"
+              "(type, resolution, flags, limit, event, handle) (hex, 82A69290 "
+              "for Kinect Sports: Season Two).",
+              "Kinect");
+DEFINE_string(nui_image_release_function, "",
+              "Kinect research: guest address of the title's "
+              "NuiImageStreamReleaseFrame(stream, frame) (hex, 82A68978 for "
+              "Kinect Sports: Season Two).",
+              "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
@@ -193,6 +212,8 @@ void SignalSkeletonReady() {
     event->Set(0, false);
   }
 }
+
+void SignalImageStreamEvents();
 
 std::mutex fake_camera_mutex;
 std::condition_variable fake_camera_cond;
@@ -267,6 +288,7 @@ int FakeCameraMain() {
           ++frame;
         }
         SignalSkeletonReady();
+        SignalImageStreamEvents();
       }
     }
     for (const auto& call : calls) {
@@ -807,6 +829,196 @@ void NuiImageStreamGetNextFrameReturn(cpu::ppc::PPCContext* ppc_context, void*,
   }
 }
 
+// Depth frames made by Xenia, for titles whose NUI never finishes a camera
+// frame. Streams are learned from NuiImageStreamOpen; depth streams (types 0
+// and 7, depth with player index) get frames with the player drawn in.
+struct SyntheticStream {
+  uint32_t type = 0;
+  uint32_t resolution = 0;
+  uint32_t event = 0;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t pitch = 0;         // Texels, a multiple of 32.
+  uint32_t frames[2] = {};    // NUI_IMAGE_FRAME, 0x40 bytes each.
+  uint32_t textures[2] = {};  // D3DTexture headers, 0x40 bytes each.
+  uint32_t pixels[2] = {};    // Physical memory.
+  uint32_t next = 0;
+  uint32_t frame_number = 0;
+  std::chrono::steady_clock::time_point last_frame;
+};
+std::mutex synthetic_streams_mutex;
+std::map<uint32_t, SyntheticStream> synthetic_streams;
+thread_local uint32_t stream_open_type = 0;
+thread_local uint32_t stream_open_resolution = 0;
+thread_local uint32_t stream_open_event = 0;
+thread_local uint32_t stream_open_handle_ptr = 0;
+
+void NuiImageStreamOpenEntry(cpu::ppc::PPCContext* ppc_context, void*, void*) {
+  stream_open_type = static_cast<uint32_t>(ppc_context->r[3]);
+  stream_open_resolution = static_cast<uint32_t>(ppc_context->r[4]);
+  stream_open_event = static_cast<uint32_t>(ppc_context->r[7]);
+  stream_open_handle_ptr = static_cast<uint32_t>(ppc_context->r[8]);
+}
+
+void NuiImageStreamOpenReturn(cpu::ppc::PPCContext* ppc_context, void*, void*) {
+  const int32_t result = static_cast<int32_t>(ppc_context->r[3]);
+  const uint32_t handle_ptr = stream_open_handle_ptr;
+  stream_open_handle_ptr = 0;
+  if (result < 0 || !handle_ptr) {
+    XELOGI("Kinect: NuiImageStreamOpen(type {}, resolution {}) -> {:08X}",
+           stream_open_type, stream_open_resolution, uint32_t(result));
+    return;
+  }
+  auto memory = kernel_memory();
+  const uint32_t handle =
+      xe::load_and_swap<uint32_t>(memory->TranslateVirtual(handle_ptr));
+  SyntheticStream stream;
+  stream.type = stream_open_type;
+  stream.resolution = stream_open_resolution;
+  stream.event = stream_open_event;
+  static const uint32_t kWidths[] = {80, 320, 640, 1280};
+  static const uint32_t kHeights[] = {60, 240, 480, 960};
+  const uint32_t r = std::min<uint32_t>(stream.resolution, 3);
+  stream.width = kWidths[r];
+  stream.height = kHeights[r];
+  stream.pitch = (stream.width + 31) & ~31u;
+  const bool depth = stream.type == 0 || stream.type == 7;
+  if (depth && cvars::nui_synthesize_depth_frames) {
+    auto heap = memory->LookupHeapByType(true, 0x1000);
+    for (int i = 0; i < 2; ++i) {
+      stream.frames[i] = memory->SystemHeapAlloc(0x40);
+      stream.textures[i] = memory->SystemHeapAlloc(0x40);
+      uint32_t pixels = 0;
+      heap->Alloc(stream.pitch * stream.height * 2, 0x1000,
+                  kMemoryAllocationReserve | kMemoryAllocationCommit,
+                  kMemoryProtectRead | kMemoryProtectWrite, false, &pixels);
+      stream.pixels[i] = pixels;
+      std::memset(memory->TranslateVirtual(stream.frames[i]), 0, 0x40);
+      uint8_t* texture = memory->TranslateVirtual(stream.textures[i]);
+      std::memset(texture, 0, 0x40);
+      // D3DResource: Common (type 3, texture), ReferenceCount; then the
+      // texture fetch constant at +0x1C.
+      xe::store_and_swap<uint32_t>(texture + 0x00, 3);
+      xe::store_and_swap<uint32_t>(texture + 0x04, 1);
+      gpu::xenos::xe_gpu_texture_fetch_t fetch = {};
+      fetch.type = gpu::xenos::FetchConstantType::kTexture;
+      fetch.pitch = stream.pitch >> 5;
+      fetch.tiled = 0;
+      fetch.format = gpu::xenos::TextureFormat::k_16;
+      fetch.endianness = gpu::xenos::Endian::k8in16;
+      fetch.base_address = pixels >> 12;
+      fetch.size_2d.width = stream.width - 1;
+      fetch.size_2d.height = stream.height - 1;
+      fetch.swizzle = 0x688;  // XYZW.
+      fetch.dimension = gpu::xenos::DataDimension::k2DOrStacked;
+      const uint32_t dwords[6] = {fetch.dword_0, fetch.dword_1, fetch.dword_2,
+                                  fetch.dword_3, fetch.dword_4, fetch.dword_5};
+      for (int d = 0; d < 6; ++d) {
+        xe::store_and_swap<uint32_t>(texture + 0x1C + d * 4, dwords[d]);
+      }
+    }
+  }
+  XELOGI(
+      "Kinect: NuiImageStreamOpen(type {}, resolution {}, event {:08X}) -> "
+      "stream {:08X}{}",
+      stream.type, stream.resolution, stream.event, handle,
+      stream.frames[0] ? ", Xenia makes its depth frames" : "");
+  std::lock_guard<std::mutex> lock(synthetic_streams_mutex);
+  synthetic_streams[handle] = stream;
+}
+
+// Replaces NuiImageStreamGetNextFrame(stream, timeout, frame_ptr) when depth
+// frames are made by Xenia: depth streams get a new frame about 30 times a
+// second, other streams never have one.
+void NuiImageStreamGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
+                                        void*, void*) {
+  using namespace std::chrono;
+  const uint32_t handle = static_cast<uint32_t>(ppc_context->r[3]);
+  const uint32_t timeout_ms = static_cast<uint32_t>(ppc_context->r[4]);
+  const uint32_t out_ptr = static_cast<uint32_t>(ppc_context->r[5]);
+  auto memory = kernel_memory();
+  if (out_ptr) {
+    xe::store_and_swap<uint32_t>(memory->TranslateVirtual(out_ptr), 0);
+  }
+  std::unique_lock<std::mutex> lock(synthetic_streams_mutex);
+  auto it = synthetic_streams.find(handle);
+  if (it == synthetic_streams.end() || !it->second.frames[0] || !out_ptr) {
+    lock.unlock();
+    if (timeout_ms) {
+      std::this_thread::sleep_for(
+          milliseconds(std::min<uint32_t>(timeout_ms, 33)));
+    }
+    ppc_context->r[3] = 0x8000000A;  // E_PENDING: no frame.
+    return;
+  }
+  SyntheticStream& stream = it->second;
+  auto now = steady_clock::now();
+  const auto due = stream.last_frame + milliseconds(30);
+  if (now < due) {
+    if (timeout_ms != 0xFFFFFFFF && now + milliseconds(timeout_ms) < due) {
+      ppc_context->r[3] = 0x8000000A;
+      return;
+    }
+    lock.unlock();
+    std::this_thread::sleep_until(due);
+    lock.lock();
+    now = steady_clock::now();
+  }
+  stream.last_frame = now;
+  const uint32_t index = stream.next;
+  stream.next ^= 1;
+  ++stream.frame_number;
+  const uint32_t frame_ptr = stream.frames[index];
+  uint8_t* frame = memory->TranslateVirtual<uint8_t*>(frame_ptr);
+  std::memset(frame, 0, 0x40);
+  xe::store_and_swap<uint64_t>(frame + 0x00,
+                               uint64_t(stream.frame_number) * 333333);
+  xe::store_and_swap<uint32_t>(frame + 0x08, stream.frame_number);
+  xe::store_and_swap<uint32_t>(frame + 0x0C, stream.type);
+  xe::store_and_swap<uint32_t>(frame + 0x10, stream.resolution);
+  xe::store_and_swap<uint32_t>(frame + 0x14, stream.textures[index]);
+  const uint32_t pixels = stream.pixels[index];
+  const uint32_t width = stream.width, height = stream.height,
+                 pitch = stream.pitch;
+  const uint32_t frame_number = stream.frame_number;
+  lock.unlock();
+  memory->TriggerPhysicalMemoryCallbacks(
+      xe::global_critical_region::AcquireDirect(), pixels, pitch * 2 * height,
+      true, true);
+  DrawDepthImage(memory->TranslateVirtual<uint8_t*>(pixels), width, height,
+                 pitch * 2);
+  if (frame_number <= 2) {
+    XELOGI("Kinect: made depth frame {} ({}x{}) for stream {:08X}",
+           frame_number, width, height, handle);
+  }
+  xe::store_and_swap<uint32_t>(memory->TranslateVirtual(out_ptr), frame_ptr);
+  ppc_context->r[3] = 0;  // S_OK.
+}
+
+// Replaces NuiImageStreamReleaseFrame when Xenia makes the frames.
+void NuiImageStreamReleaseFrameOverride(cpu::ppc::PPCContext* ppc_context,
+                                        void*, void*) {
+  ppc_context->r[3] = 0;
+}
+
+void SignalImageStreamEvents() {
+  std::vector<uint32_t> events;
+  {
+    std::lock_guard<std::mutex> lock(synthetic_streams_mutex);
+    for (auto& entry : synthetic_streams) {
+      if (entry.second.frames[0] && entry.second.event) {
+        events.push_back(entry.second.event);
+      }
+    }
+  }
+  for (uint32_t handle : events) {
+    auto event = kernel_state()->object_table()->LookupObject<XEvent>(handle);
+    if (event) {
+      event->Set(0, false);
+    }
+  }
+}
+
 void RegisterNuiOverrides() {
   static std::once_flag registered;
   std::call_once(registered, [] {
@@ -856,28 +1068,65 @@ void RegisterNuiOverrides() {
             enable_address);
       }
     }
-    if (!cvars::nui_image_frame_function.empty()) {
-      const uint32_t image_address = static_cast<uint32_t>(
-          std::strtoul(cvars::nui_image_frame_function.c_str(), nullptr, 16));
-      if (image_address && starts_function(image_address)) {
+    auto parse_address = [](const std::string& text) {
+      return static_cast<uint32_t>(std::strtoul(text.c_str(), nullptr, 16));
+    };
+    if (!cvars::nui_image_stream_open_function.empty()) {
+      const uint32_t open_address =
+          parse_address(cvars::nui_image_stream_open_function);
+      if (open_address && starts_function(open_address)) {
         processor->SetGuestFunctionEntryHook(
-            image_address,
-            processor->DefineBuiltin("NuiImageStreamGetNextFrameEntry",
-                                     NuiImageStreamGetNextFrameEntry, nullptr,
-                                     nullptr));
+            open_address, processor->DefineBuiltin("NuiImageStreamOpenEntry",
+                                                   NuiImageStreamOpenEntry,
+                                                   nullptr, nullptr));
         processor->SetGuestFunctionReturnHook(
-            image_address,
-            processor->DefineBuiltin("NuiImageStreamGetNextFrameReturn",
-                                     NuiImageStreamGetNextFrameReturn, nullptr,
-                                     nullptr));
-        XELOGI("Kinect: drawing the player into depth frames from {:08X}",
-               image_address);
-      } else {
-        XELOGE(
-            "Kinect: {:08X} is not a function start; "
-            "nui_image_frame_function ignored",
-            image_address);
+            open_address, processor->DefineBuiltin("NuiImageStreamOpenReturn",
+                                                   NuiImageStreamOpenReturn,
+                                                   nullptr, nullptr));
+        XELOGI("Kinect: watching NuiImageStreamOpen at {:08X}", open_address);
       }
+    }
+    const uint32_t image_address =
+        cvars::nui_image_frame_function.empty()
+            ? 0
+            : parse_address(cvars::nui_image_frame_function);
+    if (image_address && !starts_function(image_address)) {
+      XELOGE(
+          "Kinect: {:08X} is not a function start; "
+          "nui_image_frame_function ignored",
+          image_address);
+    } else if (image_address && cvars::nui_synthesize_depth_frames) {
+      processor->OverrideGuestFunction(
+          image_address,
+          processor->DefineBuiltin("NuiImageStreamGetNextFrame",
+                                   NuiImageStreamGetNextFrameOverride, nullptr,
+                                   nullptr));
+      const uint32_t release_address =
+          parse_address(cvars::nui_image_release_function);
+      if (release_address && starts_function(release_address)) {
+        processor->OverrideGuestFunction(
+            release_address,
+            processor->DefineBuiltin("NuiImageStreamReleaseFrame",
+                                     NuiImageStreamReleaseFrameOverride,
+                                     nullptr, nullptr));
+      }
+      XELOGI(
+          "Kinect: making depth frames for NuiImageStreamGetNextFrame at "
+          "{:08X} (release {:08X})",
+          image_address, release_address);
+    } else if (image_address) {
+      processor->SetGuestFunctionEntryHook(
+          image_address,
+          processor->DefineBuiltin("NuiImageStreamGetNextFrameEntry",
+                                   NuiImageStreamGetNextFrameEntry, nullptr,
+                                   nullptr));
+      processor->SetGuestFunctionReturnHook(
+          image_address,
+          processor->DefineBuiltin("NuiImageStreamGetNextFrameReturn",
+                                   NuiImageStreamGetNextFrameReturn, nullptr,
+                                   nullptr));
+      XELOGI("Kinect: drawing the player into depth frames from {:08X}",
+             image_address);
     }
     if (cvars::nui_depth_frame_function == "82A545B8" &&
         kernel_state()->title_id() == 0x4D5308ED) {
