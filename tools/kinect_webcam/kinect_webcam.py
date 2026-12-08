@@ -114,6 +114,11 @@ def main():
     parser.add_argument("--recenter", type=float, default=15.0,
                         help="seconds over which your starting spot drifts to where "
                              "you stand (0 = never; default 15)")
+    parser.add_argument("--snapshot-seconds", type=float, default=3.0,
+                        help="save a picture of the preview with the numbers sent every N "
+                             "seconds (0 = off; default 3)")
+    parser.add_argument("--snapshot-path", default="webcam_snapshot.jpg",
+                        help="where the snapshot goes (default webcam_snapshot.jpg)")
     parser.add_argument("--countdown", type=float, default=5.0,
                         help="seconds to walk to your spot before it is set (default 5)")
     parser.add_argument("--hold", type=float, default=0.7,
@@ -149,6 +154,7 @@ def main():
     last_joints = None
     last_tracked_time = 0.0
     calibration = None
+    last_snapshot = 0.0
     previous_calibration = None
     spot_time = time.time() + args.countdown
     side_gain = args.side_gain
@@ -274,6 +280,21 @@ def main():
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
             cv2.putText(preview, "Q quit  M flip  C camera  K set spot  [ ] sideways", (10, height - 12),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            if args.snapshot_seconds > 0 and now - last_snapshot >= args.snapshot_seconds:
+                # A picture of what the tool sees and sends, for troubleshooting.
+                last_snapshot = now
+                snap = preview.copy()
+                if tracked and joints is not None:
+                    names = {3: "head", 0: "hips", 7: "left hand", 11: "right hand"}
+                    for row, (index, name) in enumerate(names.items()):
+                        x, y, z = joints[index]
+                        cv2.putText(snap, f"{name}: x {x:+.2f}  y {y:+.2f}  z {z:.2f}",
+                                    (10, 60 + row * 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+                                    (255, 255, 0), 2)
+                try:
+                    cv2.imwrite(args.snapshot_path, snap)
+                except Exception:
+                    pass
             cv2.imshow("Kinect webcam -> Xenia", preview)
             key = cv2.waitKey(1) & 0xFF
             if key in (ord("q"), 27):
