@@ -94,6 +94,16 @@ dword_result_t XAudioUnregisterRenderDriverClient_entry(
 DECLARE_XBOXKRNL_EXPORT1(XAudioUnregisterRenderDriverClient, kAudio,
                          kImplemented);
 
+// Echo cancellation for the Kinect microphone: there is no microphone.
+dword_result_t XAudioRegisterRenderDriverMECClient_entry(lpdword_t callback_ptr,
+                                                         lpdword_t driver_ptr) {
+  if (driver_ptr) {
+    *driver_ptr = 0;
+  }
+  return X_E_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XBOXKRNL_EXPORT1(XAudioRegisterRenderDriverMECClient, kAudio, kStub);
+
 dword_result_t XAudioSubmitRenderDriverFrame_entry(lpunknown_t driver_ptr,
                                                    lpunknown_t samples_ptr) {
   assert_true((driver_ptr.guest_address() & 0xFFFF0000) == 0x41550000);

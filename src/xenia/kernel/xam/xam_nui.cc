@@ -452,6 +452,13 @@ dword_result_t XamVoiceGetMicArrayAudioEx_entry(dword_t unk1, dword_t unk2,
 }
 DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayAudioEx, kNone, kStub);
 
+// The Kinect's serial number: not known (nothing is written; the arguments
+// are not known for sure).
+dword_result_t XamNuiGetDeviceSerialNumber_entry(dword_t unk1, dword_t unk2) {
+  return X_E_FAIL;
+}
+DECLARE_XAM_EXPORT1(XamNuiGetDeviceSerialNumber, kNone, kStub);
+
 dword_result_t XamCacheOpenFile_entry(dword_t unk1, dword_t unk2, dword_t unk3,
                                       dword_t unk4) {
   return X_ERROR_FILE_NOT_FOUND;

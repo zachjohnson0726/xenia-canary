@@ -42,6 +42,13 @@ DEFINE_int32(
     "                    bad idea, could lead to undefined behavior.",
     "Content");
 
+DEFINE_bool(nui_speech_pack, true,
+            "Kinect research: let titles open the Kinect speech language pack "
+            "(XamContentOpenFile root nuispeech). Off, the title finds no "
+            "speech pack and runs without voice commands; Xenia has no Kinect "
+            "microphone.",
+            "Kinect");
+
 namespace xe {
 namespace kernel {
 namespace xam {
@@ -579,7 +586,11 @@ dword_result_t XamContentOpenFile_entry(
   const std::string guest_path(path.value());
   const std::string root(root_name.value());
 
-  const std::filesystem::path host_path = CopyGuestFileToHostCache(guest_path);
+  const bool speech_pack = root.rfind("nuispeech", 0) == 0;
+  const std::filesystem::path host_path =
+      speech_pack && !cvars::nui_speech_pack
+          ? std::filesystem::path()
+          : CopyGuestFileToHostCache(guest_path);
   if (!host_path.empty() &&
       kernel_state()->content_manager()->OpenAndMountPackage(host_path, root)) {
     result = X_ERROR_SUCCESS;
