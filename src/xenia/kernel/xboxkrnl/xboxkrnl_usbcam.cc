@@ -153,6 +153,7 @@ struct PendingFrameRead {
   uint32_t completion_routine;
   uint32_t stream;
   uint32_t buffer;
+  uint32_t size;  // The request's buffer size.
 };
 
 // A completion routine call (request, status, bytes) the camera owes.
@@ -188,8 +189,6 @@ int FakeCameraMain() {
       fake_camera_completions.clear();
       if (std::chrono::steady_clock::now() >= next_frame) {
         next_frame += 33ms;
-        const uint32_t bytes =
-            static_cast<uint32_t>(cvars::nui_fake_frame_bytes);
         std::vector<uint32_t> served;
         for (auto it = fake_camera_reads.begin();
              it != fake_camera_reads.end();) {
@@ -199,6 +198,11 @@ int FakeCameraMain() {
             continue;
           }
           served.push_back(it->stream);
+          // Fill what the title asked for, never more than its buffer.
+          uint32_t bytes = static_cast<uint32_t>(cvars::nui_fake_frame_bytes);
+          if (it->size && (bytes == 0 || bytes > it->size)) {
+            bytes = it->size;
+          }
           // Stream 2 carries depth, the others color.
           const uint8_t fill = static_cast<uint8_t>(
               it->stream == 2 ? cvars::nui_fake_depth_byte
@@ -688,7 +692,8 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
         joint(3, 2), joint(7, 0), joint(7, 1), joint(7, 2), joint(11, 0),
         joint(11, 1), joint(11, 2));
   }
-  if (cvars::nui_depth_frame_function == "82A545B8") {
+  if (cvars::nui_depth_frame_function == "82A545B8" &&
+      kernel_state()->title_id() == 0x4D5308ED) {
     // Kinect Adventures: watch (and optionally set) its skeleton mode and
     // first player slot.
     auto memory = kernel_memory();
@@ -728,12 +733,27 @@ void RegisterNuiOverrides() {
       return;
     }
     auto processor = kernel_state()->processor();
+    // A wrong address (settings meant for another game) would patch the
+    // middle of some unrelated code: only hook what starts like a function.
+    auto starts_function = [](uint32_t guest_address) {
+      const uint32_t first = xe::load_and_swap<uint32_t>(
+          kernel_memory()->TranslateVirtual(guest_address));
+      return first == 0x7D8802A6;  // mflr r12
+    };
+    if (!starts_function(address)) {
+      XELOGE(
+          "Kinect: {:08X} is not the start of a function in this game; "
+          "nui_skeleton_function is probably meant for another game",
+          address);
+      return;
+    }
     processor->OverrideGuestFunction(
         address, processor->DefineBuiltin("NuiSkeletonGetNextFrame",
                                           NuiSkeletonGetNextFrameOverride,
                                           nullptr, nullptr));
     XELOGI("Kinect: answering NuiSkeletonGetNextFrame at {:08X}", address);
-    if (cvars::nui_depth_frame_function == "82A545B8") {
+    if (cvars::nui_depth_frame_function == "82A545B8" &&
+        kernel_state()->title_id() == 0x4D5308ED) {
       processor->OverrideGuestFunction(
           0x82A545B8,
           processor->DefineBuiltin("NuiImageFrame", NuiImageFrameOverride,
@@ -796,8 +816,8 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
     {
       std::lock_guard<std::mutex> lock(fake_camera_mutex);
       if (code == 5 && completion_routine) {
-        fake_camera_reads.push_back(
-            {request_ptr.value(), completion_routine, request[6], request[7]});
+        fake_camera_reads.push_back({request_ptr.value(), completion_routine,
+                                     request[6], request[7], request[8]});
       } else if (completion_routine) {
         fake_camera_completions.push_back(
             {request_ptr.value(), completion_routine, 0, 0});
