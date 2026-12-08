@@ -421,9 +421,27 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
   } else if (cvars::nui_fake_skeleton) {
     FillFakeSkeleton(frame + kSkeletonDataOffset, frame_number);
   }
-  if (frame_number <= 3) {
-    XELOGI("Kinect: skeleton frame {} into {:08X}{}", frame_number, frame_ptr,
-           cvars::nui_fake_skeleton ? " (fake player)" : "");
+  // Log the source whenever it changes, and the hands every 2 seconds.
+  static int last_source = -1;
+  const int source = from_webcam ? 2 : (cvars::nui_fake_skeleton ? 1 : 0);
+  static const char* const source_names[] = {"no player", "fake player",
+                                             "webcam player"};
+  if (source != last_source || frame_number <= 3) {
+    XELOGI("Kinect: skeleton frame {} into {:08X}: {}", frame_number,
+           frame_ptr, source_names[source]);
+    last_source = source;
+  }
+  if (frame_number % 60 == 0 && source != 0) {
+    const uint8_t* data = frame + kSkeletonDataOffset;
+    auto joint = [data](int index, int axis) {
+      return xe::load_and_swap<float>(data + 0x20 + index * 16 + axis * 4);
+    };
+    XELOGI(
+        "Kinect: frame {} {}: head ({:.2f} {:.2f} {:.2f}) left hand ({:.2f} "
+        "{:.2f} {:.2f}) right hand ({:.2f} {:.2f} {:.2f})",
+        frame_number, source_names[source], joint(3, 0), joint(3, 1),
+        joint(3, 2), joint(7, 0), joint(7, 1), joint(7, 2), joint(11, 0),
+        joint(11, 1), joint(11, 2));
   }
   ppc_context->r[3] = 0;  // S_OK.
 }
