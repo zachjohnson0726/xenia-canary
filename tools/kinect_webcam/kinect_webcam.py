@@ -111,6 +111,9 @@ def main():
     parser.add_argument("--side-gain", type=float, default=2.5,
                         help="how much bigger sideways steps look to the game (default 2.5; "
                              "[ and ] change it while running)")
+    parser.add_argument("--recenter", type=float, default=15.0,
+                        help="seconds over which your starting spot drifts to where "
+                             "you stand (0 = never; default 15)")
     parser.add_argument("--countdown", type=float, default=5.0,
                         help="seconds to walk to your spot before it is set (default 5)")
     parser.add_argument("--hold", type=float, default=0.7,
@@ -204,6 +207,16 @@ def main():
                 c = calibration or previous_calibration or {
                     "frames": 0, "torso": torso, "width": shoulder_width, "x": width * 0.5,
                     "hip_y": hip_px[1], "shoulder_y": shoulder_px[1], "hips": hips_visible}
+                if calibration is not None and calibration["frames"] >= 15 and \
+                        args.recenter > 0:
+                    # Drift the starting spot toward where you are, so a spot set
+                    # in the wrong place fixes itself; quick moves still count.
+                    k = 1.0 / max(1.0, args.recenter * max(fps, 10.0))
+                    c["x"] += (anchor[0] - c["x"]) * k
+                    c["hip_y"] += (hip_px[1] - c["hip_y"]) * k
+                    c["shoulder_y"] += (shoulder_px[1] - c["shoulder_y"]) * k
+                    c["torso"] += (torso - c["torso"]) * k
+                    c["width"] += (shoulder_width - c["width"]) * k
                 if hips_visible and c["hips"] and c["torso"] > 5:
                     scale = c["torso"] / max(torso, 1.0)
                     ref_y = c["hip_y"]
