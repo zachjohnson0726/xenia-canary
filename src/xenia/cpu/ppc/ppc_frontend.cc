@@ -34,6 +34,10 @@ DEFINE_string(trace_guest_functions, "",
 DEFINE_int32(trace_guest_functions_max_hits, 3,
              "How many entries of each traced guest function are logged.",
              "CPU");
+DEFINE_int32(trace_guest_functions_skip_hits, 0,
+             "How many entries (and returns) of each traced guest function "
+             "are passed over before logging starts.",
+             "CPU");
 
 namespace xe {
 namespace cpu {
@@ -119,7 +123,9 @@ void TraceGuestEntry(PPCContext* ppc_context, void* arg0, void* arg1) {
     std::lock_guard<std::mutex> lock(hits_mutex);
     hit = ++hits[address];
   }
-  if (hit > cvars::trace_guest_functions_max_hits) {
+  if (hit <= cvars::trace_guest_functions_skip_hits ||
+      hit > cvars::trace_guest_functions_skip_hits +
+                cvars::trace_guest_functions_max_hits) {
     return;
   }
   XELOGI(
@@ -143,7 +149,9 @@ void TraceGuestReturn(PPCContext* ppc_context, void* arg0, void* arg1) {
     std::lock_guard<std::mutex> lock(hits_mutex);
     hit = ++hits[address];
   }
-  if (hit > cvars::trace_guest_functions_max_hits) {
+  if (hit <= cvars::trace_guest_functions_skip_hits ||
+      hit > cvars::trace_guest_functions_skip_hits +
+                cvars::trace_guest_functions_max_hits) {
     return;
   }
   XELOGI("Trace: {:08X} return {} r3={:08X} to {:08X}", address, hit,
