@@ -164,6 +164,11 @@ bool PPCHIRBuilder::Emit(GuestFunction* function, uint32_t flags) {
         CallExtern(override_function);
         Return();
       }
+      if (Function* entry_hook =
+              frontend_->processor()->GetGuestFunctionEntryHook(
+                  start_address)) {
+        CallExtern(entry_hook);
+      }
     }
     if (frontend_->ShouldTraceGuestEntry(start_address)) {
       if (offset == 0) {

@@ -745,15 +745,15 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
   ppc_context->r[3] = 0;  // S_OK.
 }
 
-// Replaces the title's NuiSkeletonTrackingEnable(event, flags): keeps the
-// event, which Xenia then sets for every skeleton frame.
-void NuiSkeletonTrackingEnableOverride(cpu::ppc::PPCContext* ppc_context, void*,
-                                       void*) {
+// Runs at the start of the title's NuiSkeletonTrackingEnable(event, flags),
+// which then runs as usual: keeps the event, which Xenia sets for every
+// skeleton frame.
+void NuiSkeletonTrackingEnableHook(cpu::ppc::PPCContext* ppc_context, void*,
+                                   void*) {
   const uint32_t handle = static_cast<uint32_t>(ppc_context->r[3]);
   skeleton_ready_event.store(handle);
   XELOGI("Kinect: NuiSkeletonTrackingEnable(event {:08X}, flags {:08X})",
          handle, static_cast<uint32_t>(ppc_context->r[4]));
-  ppc_context->r[3] = 0;  // S_OK.
 }
 
 void RegisterNuiOverrides() {
@@ -791,12 +791,12 @@ void RegisterNuiOverrides() {
       const uint32_t enable_address = static_cast<uint32_t>(std::strtoul(
           cvars::nui_tracking_enable_function.c_str(), nullptr, 16));
       if (enable_address && starts_function(enable_address)) {
-        processor->OverrideGuestFunction(
+        processor->SetGuestFunctionEntryHook(
             enable_address,
-            processor->DefineBuiltin("NuiSkeletonTrackingEnable",
-                                     NuiSkeletonTrackingEnableOverride, nullptr,
+            processor->DefineBuiltin("NuiSkeletonTrackingEnableHook",
+                                     NuiSkeletonTrackingEnableHook, nullptr,
                                      nullptr));
-        XELOGI("Kinect: answering NuiSkeletonTrackingEnable at {:08X}",
+        XELOGI("Kinect: watching NuiSkeletonTrackingEnable at {:08X}",
                enable_address);
       } else {
         XELOGE(

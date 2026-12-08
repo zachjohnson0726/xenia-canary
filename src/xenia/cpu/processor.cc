@@ -245,6 +245,17 @@ void Processor::OverrideGuestFunction(uint32_t address, Function* builtin) {
   guest_function_overrides_[address] = builtin;
 }
 
+void Processor::SetGuestFunctionEntryHook(uint32_t address, Function* builtin) {
+  std::lock_guard<std::mutex> lock(guest_function_overrides_mutex_);
+  guest_function_entry_hooks_[address] = builtin;
+}
+
+Function* Processor::GetGuestFunctionEntryHook(uint32_t address) {
+  std::lock_guard<std::mutex> lock(guest_function_overrides_mutex_);
+  auto it = guest_function_entry_hooks_.find(address);
+  return it == guest_function_entry_hooks_.end() ? nullptr : it->second;
+}
+
 Function* Processor::GetGuestFunctionOverride(uint32_t address) {
   std::lock_guard<std::mutex> lock(guest_function_overrides_mutex_);
   auto it = guest_function_overrides_.find(address);

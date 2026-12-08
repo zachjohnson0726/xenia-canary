@@ -116,6 +116,11 @@ class Processor {
   void OverrideGuestFunction(uint32_t address, Function* builtin);
   Function* GetGuestFunctionOverride(uint32_t address);
 
+  // Runs a builtin at the start of a guest function, which then runs as usual
+  // (only for functions translated after this call).
+  void SetGuestFunctionEntryHook(uint32_t address, Function* builtin);
+  Function* GetGuestFunctionEntryHook(uint32_t address);
+
   Function* QueryFunction(uint32_t address);
   std::vector<Function*> FindFunctionsWithAddress(uint32_t address);
   void RemoveFunctionByAddress(uint32_t address);
@@ -287,6 +292,7 @@ class Processor {
   std::map<uint32_t, std::unique_ptr<ThreadDebugInfo>> thread_debug_infos_;
   std::mutex guest_function_overrides_mutex_;
   std::map<uint32_t, Function*> guest_function_overrides_;
+  std::map<uint32_t, Function*> guest_function_entry_hooks_;
 
   // TODO(benvanik): cleanup/change structures.
   std::vector<Breakpoint*> breakpoints_;
