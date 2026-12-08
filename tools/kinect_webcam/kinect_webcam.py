@@ -196,8 +196,8 @@ def main():
                 else:
                     scale = c["width"] / max(shoulder_width, 1.0)
                     ref_y = c["shoulder_y"] if not hips_visible else c["hip_y"]
-                target = min(max(args.distance * scale, 0.8), 4.5)
-                distance += (target - distance) * 0.35
+                target_distance = min(max(args.distance * scale, 0.8), 4.5)
+                distance += (target_distance - distance) * 0.35
                 offset_x = -(anchor[0] / width - 0.5) * width / focal * distance
                 if mirror:
                     offset_x = -offset_x
