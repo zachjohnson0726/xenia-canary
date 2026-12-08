@@ -8,7 +8,8 @@ skeleton when [Kinect] nui_skeleton_udp_port matches --port.
 Packet (little-endian): b"KNCT", u32 version (1), u32 flags (bit 0: tracked),
 then 20 x (x, y, z) float32.
 
-Keys in the preview window: Q or Esc quits, M flips left/right, C tries the next camera.
+Keys in the preview window: Q or Esc quits, M flips left/right, C tries the next camera,
+K makes where you stand now the starting spot.
 """
 
 import argparse
@@ -105,8 +106,8 @@ def main():
     parser.add_argument("--hip-height", type=float, default=0.0,
                         help="hip height relative to the virtual sensor, meters (default 0)")
     parser.add_argument("--distance", type=float, default=2.2,
-                        help="distance the game sees you at, meters (default 2.2; 0 estimates it "
-                             "from your shoulder width)")
+                        help="distance the game sees you at where you stood when the tool started "
+                             "(or when you pressed K), meters (default 2.2)")
     parser.add_argument("--hold", type=float, default=0.7,
                         help="seconds to keep the last pose when tracking drops (default 0.7)")
     parser.add_argument("--mirror", action="store_true", help="flip left and right")
@@ -139,6 +140,7 @@ def main():
     sent = 0
     last_joints = None
     last_tracked_time = 0.0
+    calibration = None
     last_time = time.time()
     fps = 0.0
     print(f"Sending Kinect skeletons to 127.0.0.1:{args.port}. Q or Esc quits, M flips left/right.")
@@ -163,21 +165,45 @@ def main():
                     joints[:, 0] *= -1.0
                     joints = joints[[0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7,
                                      16, 17, 18, 19, 12, 13, 14, 15]]
-                if args.distance > 0:
-                    distance = args.distance
-                else:
-                    estimate = estimate_distance(result.pose_landmarks,
-                                                 result.pose_world_landmarks, width, args.fov)
-                    if estimate:
-                        distance += (min(max(estimate, 1.0), 4.0) - distance) * 0.1
-                # Where the hips are in the picture moves the player left/right.
-                hip_x = (lm[LEFT_HIP].x + lm[RIGHT_HIP].x) * 0.5
+                # Where you are in the room, from the picture: body size gives
+                # the distance, the body's position gives left/right and up/down.
+                # The first frames (or K) record where you stand as the base.
                 focal = (width * 0.5) / math.tan(math.radians(args.fov) * 0.5)
-                offset_x = -(hip_x - 0.5) * width / focal * distance
+                ls, rs = lm[LEFT_SHOULDER], lm[RIGHT_SHOULDER]
+                lh, rh = lm[LEFT_HIP], lm[RIGHT_HIP]
+                shoulder_px = np.array([(ls.x + rs.x) * 0.5 * width, (ls.y + rs.y) * 0.5 * height])
+                hip_px = np.array([(lh.x + rh.x) * 0.5 * width, (lh.y + rh.y) * 0.5 * height])
+                hips_visible = min(lh.visibility, rh.visibility) > 0.5
+                shoulder_width = math.hypot((ls.x - rs.x) * width, (ls.y - rs.y) * height)
+                torso = float(np.linalg.norm(hip_px - shoulder_px))
+                anchor = hip_px if hips_visible else shoulder_px
+                if calibration is None or calibration["frames"] < 15:
+                    if calibration is None:
+                        calibration = {"frames": 0, "torso": 0.0, "width": 0.0,
+                                       "hip_y": 0.0, "shoulder_y": 0.0, "hips": hips_visible}
+                    c = calibration
+                    c["frames"] += 1
+                    k = 1.0 / c["frames"]
+                    c["torso"] += (torso - c["torso"]) * k
+                    c["width"] += (shoulder_width - c["width"]) * k
+                    c["hip_y"] += (hip_px[1] - c["hip_y"]) * k
+                    c["shoulder_y"] += (shoulder_px[1] - c["shoulder_y"]) * k
+                    c["hips"] = c["hips"] and hips_visible
+                c = calibration
+                if hips_visible and c["hips"] and c["torso"] > 5:
+                    scale = c["torso"] / max(torso, 1.0)
+                    ref_y = c["hip_y"]
+                else:
+                    scale = c["width"] / max(shoulder_width, 1.0)
+                    ref_y = c["shoulder_y"] if not hips_visible else c["hip_y"]
+                target = min(max(args.distance * scale, 0.8), 4.5)
+                distance += (target - distance) * 0.35
+                offset_x = -(anchor[0] / width - 0.5) * width / focal * distance
                 if mirror:
                     offset_x = -offset_x
+                offset_y = (ref_y - anchor[1]) / focal * distance
                 joints[:, 0] += offset_x
-                joints[:, 1] += args.hip_height
+                joints[:, 1] += args.hip_height + offset_y
                 joints[:, 2] += distance
                 # Light smoothing against webcam jitter.
                 if last_joints is not None:
@@ -209,11 +235,13 @@ def main():
             # Flip before drawing text so the text reads normally.
             preview = cv2.flip(preview, 1)
             status = "TRACKED" if tracked else "no player"
+            if tracked and calibration is not None and calibration["frames"] < 15:
+                status = "SETTING SPOT"
             color = (0, 200, 0) if tracked else (0, 0, 255)
             cv2.putText(preview, f"{status}  camera {camera}  {distance:.1f} m  {fps:.0f} fps"
                         f"{'  mirrored' if mirror else ''}",
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-            cv2.putText(preview, "Q/Esc: quit   M: flip left/right   C: next camera", (10, height - 12),
+            cv2.putText(preview, "Q/Esc quit  M flip  C camera  K set my spot", (10, height - 12),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
             cv2.imshow("Kinect webcam -> Xenia", preview)
             key = cv2.waitKey(1) & 0xFF
@@ -221,6 +249,9 @@ def main():
                 break
             if key == ord("m"):
                 mirror = not mirror
+            if key == ord("k"):
+                calibration = None
+                print("Recalibrating: stand where you want to play.")
             if key == ord("c"):
                 # Try the next camera numbers until one opens.
                 for step in range(1, 6):
