@@ -120,6 +120,10 @@ class Processor {
   // (only for functions translated after this call).
   void SetGuestFunctionEntryHook(uint32_t address, Function* builtin);
   Function* GetGuestFunctionEntryHook(uint32_t address);
+  // Runs a builtin where a guest function returns (blr, or a tail branch out
+  // of it), with its return value in r3.
+  void SetGuestFunctionReturnHook(uint32_t address, Function* builtin);
+  Function* GetGuestFunctionReturnHook(uint32_t address);
 
   Function* QueryFunction(uint32_t address);
   std::vector<Function*> FindFunctionsWithAddress(uint32_t address);
@@ -293,6 +297,7 @@ class Processor {
   std::mutex guest_function_overrides_mutex_;
   std::map<uint32_t, Function*> guest_function_overrides_;
   std::map<uint32_t, Function*> guest_function_entry_hooks_;
+  std::map<uint32_t, Function*> guest_function_return_hooks_;
 
   // TODO(benvanik): cleanup/change structures.
   std::vector<Breakpoint*> breakpoints_;

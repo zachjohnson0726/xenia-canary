@@ -116,6 +116,13 @@ DEFINE_string(
     "keeps the title's 'skeleton ready' event and sets it 30 times a "
     "second, as the NUI tracker would.",
     "Kinect");
+DEFINE_string(nui_image_frame_function, "",
+              "Kinect research: guest address of the title's "
+              "NuiImageStreamGetNextFrame(stream, timeout, frame) (hex, "
+              "82D28FB8 for Kinect Adventures, 82A68650 for Kinect Sports: "
+              "Season Two). Xenia then draws the player from the skeleton, "
+              "with player index 1, into every depth frame it returns.",
+              "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
@@ -560,6 +567,12 @@ void DrawDepthFrame(uint32_t frame_ptr) {
       height > 480 || pitch < width) {
     return;
   }
+  // Let the GPU's texture cache know the frame changes.
+  if (base >= 0xA0000000) {
+    memory->TriggerPhysicalMemoryCallbacks(
+        xe::global_critical_region::AcquireDirect(), base, pitch * 2 * height,
+        true, true);
+  }
   uint8_t* pixels = memory->TranslatePhysical<uint8_t*>(base);
   // Log what the NUI code made of the camera data: center pixel, range and
   // pixels with a player index.
@@ -756,6 +769,44 @@ void NuiSkeletonTrackingEnableHook(cpu::ppc::PPCContext* ppc_context, void*,
          handle, static_cast<uint32_t>(ppc_context->r[4]));
 }
 
+// Around the title's NuiImageStreamGetNextFrame(stream, timeout, frame_ptr):
+// at entry the frame pointer's address is kept, at return a new depth frame
+// gets the player drawn in.
+thread_local uint32_t image_frame_out_ptr = 0;
+std::atomic<uint32_t> image_frames_returned{0};
+std::atomic<uint32_t> image_frames_missing{0};
+
+void NuiImageStreamGetNextFrameEntry(cpu::ppc::PPCContext* ppc_context, void*,
+                                     void*) {
+  image_frame_out_ptr = static_cast<uint32_t>(ppc_context->r[5]);
+}
+
+void NuiImageStreamGetNextFrameReturn(cpu::ppc::PPCContext* ppc_context, void*,
+                                      void*) {
+  const uint32_t out_ptr = image_frame_out_ptr;
+  image_frame_out_ptr = 0;
+  const int32_t result = static_cast<int32_t>(ppc_context->r[3]);
+  if (result < 0 || !out_ptr) {
+    const uint32_t missing = ++image_frames_missing;
+    if (missing <= 3 || missing % 1000 == 0) {
+      XELOGI(
+          "Kinect: NuiImageStreamGetNextFrame -> {:08X} ({} without a frame)",
+          uint32_t(result), missing);
+    }
+    return;
+  }
+  const uint32_t frame_ptr =
+      xe::load_and_swap<uint32_t>(kernel_memory()->TranslateVirtual(out_ptr));
+  const uint32_t returned = ++image_frames_returned;
+  if (returned <= 3 || returned % 1000 == 0) {
+    XELOGI("Kinect: NuiImageStreamGetNextFrame frame {:08X} ({} returned)",
+           frame_ptr, returned);
+  }
+  if (frame_ptr) {
+    DrawDepthFrame(frame_ptr);
+  }
+}
+
 void RegisterNuiOverrides() {
   static std::once_flag registered;
   std::call_once(registered, [] {
@@ -803,6 +854,29 @@ void RegisterNuiOverrides() {
             "Kinect: {:08X} is not a function start; "
             "nui_tracking_enable_function ignored",
             enable_address);
+      }
+    }
+    if (!cvars::nui_image_frame_function.empty()) {
+      const uint32_t image_address = static_cast<uint32_t>(
+          std::strtoul(cvars::nui_image_frame_function.c_str(), nullptr, 16));
+      if (image_address && starts_function(image_address)) {
+        processor->SetGuestFunctionEntryHook(
+            image_address,
+            processor->DefineBuiltin("NuiImageStreamGetNextFrameEntry",
+                                     NuiImageStreamGetNextFrameEntry, nullptr,
+                                     nullptr));
+        processor->SetGuestFunctionReturnHook(
+            image_address,
+            processor->DefineBuiltin("NuiImageStreamGetNextFrameReturn",
+                                     NuiImageStreamGetNextFrameReturn, nullptr,
+                                     nullptr));
+        XELOGI("Kinect: drawing the player into depth frames from {:08X}",
+               image_address);
+      } else {
+        XELOGE(
+            "Kinect: {:08X} is not a function start; "
+            "nui_image_frame_function ignored",
+            image_address);
       }
     }
     if (cvars::nui_depth_frame_function == "82A545B8" &&
