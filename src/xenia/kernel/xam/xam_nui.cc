@@ -438,6 +438,27 @@ void XamNuiPlayerEngagementUpdate_entry(
 }
 DECLARE_XAM_EXPORT1(XamNuiPlayerEngagementUpdate, kNone, kStub);
 
+// Kinect ID (sign-in by face) data: there is none.
+dword_result_t XamReadBiometricData_entry(dword_t unk1, dword_t unk2,
+                                          dword_t unk3, dword_t unk4) {
+  return X_ERROR_NOT_FOUND;
+}
+DECLARE_XAM_EXPORT1(XamReadBiometricData, kNone, kStub);
+
+dword_result_t XamCacheOpenFile_entry(dword_t unk1, dword_t unk2, dword_t unk3,
+                                      dword_t unk4) {
+  return X_ERROR_FILE_NOT_FOUND;
+}
+DECLARE_XAM_EXPORT1(XamCacheOpenFile, kNone, kStub);
+
+dword_result_t XamCacheReset_entry(dword_t unk1) { return X_ERROR_SUCCESS; }
+DECLARE_XAM_EXPORT1(XamCacheReset, kNone, kStub);
+
+dword_result_t XamXlfsInitializeUploadQueue_entry(dword_t unk1) {
+  return X_ERROR_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XamXlfsInitializeUploadQueue, kNone, kStub);
+
 }  // namespace xam
 }  // namespace kernel
 }  // namespace xe

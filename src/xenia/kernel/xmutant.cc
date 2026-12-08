@@ -35,8 +35,14 @@ void XMutant::InitializeNative(void* native_ptr,
                                const X_DISPATCH_HEADER* header) {
   assert_false(mutant_);
 
-  // Haven't seen this yet, but it's possible.
-  assert_always();
+  // A KMUTANT (KeInitializeMutant) has signal state 1 while nobody owns it
+  // and 0 or less while a thread does.
+  const bool owned = static_cast<int32_t>(uint32_t(header->signal_state)) <= 0;
+  mutant_ = xe::threading::Mutant::Create(owned);
+  assert_not_null(mutant_);
+  if (owned) {
+    owning_thread_ = XThread::GetCurrentThread();
+  }
 }
 
 X_STATUS XMutant::ReleaseMutant(uint32_t priority_increment, bool abandon,
