@@ -29,6 +29,7 @@
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+#include "xenia/kernel/xevent.h"
 #include "xenia/kernel/xthread.h"
 #include "xenia/xbox.h"
 
@@ -107,6 +108,14 @@ DEFINE_bool(nui_depth_draw, true,
             "into depth frames. Off only logs what the title's NUI code made "
             "of the camera data.",
             "Kinect");
+DEFINE_string(
+    nui_tracking_enable_function, "",
+    "Kinect research: guest address of the title's "
+    "NuiSkeletonTrackingEnable(event, flags) (hex, 82D26620 for Kinect "
+    "Adventures, 82A69EC0 for Kinect Sports: Season Two). Xenia then "
+    "keeps the title's 'skeleton ready' event and sets it 30 times a "
+    "second, as the NUI tracker would.",
+    "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
@@ -163,6 +172,20 @@ struct PendingCompletion {
   uint32_t status;
   uint32_t bytes;
 };
+
+// The title's "next skeleton frame" event from NuiSkeletonTrackingEnable.
+std::atomic<uint32_t> skeleton_ready_event{0};
+
+void SignalSkeletonReady() {
+  const uint32_t handle = skeleton_ready_event.load();
+  if (!handle) {
+    return;
+  }
+  auto event = kernel_state()->object_table()->LookupObject<XEvent>(handle);
+  if (event) {
+    event->Set(0, false);
+  }
+}
 
 std::mutex fake_camera_mutex;
 std::condition_variable fake_camera_cond;
@@ -236,6 +259,7 @@ int FakeCameraMain() {
         if (!served.empty()) {
           ++frame;
         }
+        SignalSkeletonReady();
       }
     }
     for (const auto& call : calls) {
@@ -627,7 +651,7 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
     return;
   }
   std::unique_lock<std::mutex> lock(mutex);
-  const auto next_frame = last_frame + milliseconds(33);
+  const auto next_frame = last_frame + milliseconds(28);
   auto now = steady_clock::now();
   if (now < next_frame) {
     if (timeout_ms != 0xFFFFFFFF &&
@@ -721,6 +745,17 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
   ppc_context->r[3] = 0;  // S_OK.
 }
 
+// Replaces the title's NuiSkeletonTrackingEnable(event, flags): keeps the
+// event, which Xenia then sets for every skeleton frame.
+void NuiSkeletonTrackingEnableOverride(cpu::ppc::PPCContext* ppc_context, void*,
+                                       void*) {
+  const uint32_t handle = static_cast<uint32_t>(ppc_context->r[3]);
+  skeleton_ready_event.store(handle);
+  XELOGI("Kinect: NuiSkeletonTrackingEnable(event {:08X}, flags {:08X})",
+         handle, static_cast<uint32_t>(ppc_context->r[4]));
+  ppc_context->r[3] = 0;  // S_OK.
+}
+
 void RegisterNuiOverrides() {
   static std::once_flag registered;
   std::call_once(registered, [] {
@@ -752,6 +787,24 @@ void RegisterNuiOverrides() {
                                           NuiSkeletonGetNextFrameOverride,
                                           nullptr, nullptr));
     XELOGI("Kinect: answering NuiSkeletonGetNextFrame at {:08X}", address);
+    if (!cvars::nui_tracking_enable_function.empty()) {
+      const uint32_t enable_address = static_cast<uint32_t>(std::strtoul(
+          cvars::nui_tracking_enable_function.c_str(), nullptr, 16));
+      if (enable_address && starts_function(enable_address)) {
+        processor->OverrideGuestFunction(
+            enable_address,
+            processor->DefineBuiltin("NuiSkeletonTrackingEnable",
+                                     NuiSkeletonTrackingEnableOverride, nullptr,
+                                     nullptr));
+        XELOGI("Kinect: answering NuiSkeletonTrackingEnable at {:08X}",
+               enable_address);
+      } else {
+        XELOGE(
+            "Kinect: {:08X} is not a function start; "
+            "nui_tracking_enable_function ignored",
+            enable_address);
+      }
+    }
     if (cvars::nui_depth_frame_function == "82A545B8" &&
         kernel_state()->title_id() == 0x4D5308ED) {
       processor->OverrideGuestFunction(
