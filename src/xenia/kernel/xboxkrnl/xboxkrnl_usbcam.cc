@@ -129,7 +129,8 @@ DEFINE_bool(
     nui_synthesize_depth_frames, false,
     "Kinect research: answer the title's NuiImageStreamGetNextFrame "
     "(nui_image_frame_function) with depth frames Xenia makes from the "
-    "skeleton, for titles whose NUI never finishes a camera frame. Needs "
+    "skeleton (and plain color frames), for titles whose NUI never finishes "
+    "a camera frame. Needs "
     "nui_image_stream_open_function and nui_image_release_function.",
     "Kinect");
 DEFINE_string(nui_image_stream_open_function, "",
@@ -838,7 +839,9 @@ struct SyntheticStream {
   uint32_t event = 0;
   uint32_t width = 0;
   uint32_t height = 0;
-  uint32_t pitch = 0;         // Texels, a multiple of 32.
+  uint32_t pitch = 0;  // Texels, a multiple of 32.
+  uint32_t bytes_per_pixel = 2;
+  bool color = false;
   uint32_t frames[2] = {};    // NUI_IMAGE_FRAME, 0x40 bytes each.
   uint32_t textures[2] = {};  // D3DTexture headers, 0x40 bytes each.
   uint32_t pixels[2] = {};    // Physical memory.
@@ -883,16 +886,27 @@ void NuiImageStreamOpenReturn(cpu::ppc::PPCContext* ppc_context, void*, void*) {
   stream.height = kHeights[r];
   stream.pitch = (stream.width + 31) & ~31u;
   const bool depth = stream.type == 0 || stream.type == 7;
-  if (depth && cvars::nui_synthesize_depth_frames) {
+  // Type 1: the 640x480 color camera, X8R8G8B8 (NUI's own frames use D3DFMT
+  // 0x28287EB2: k_8_8_8_8_AS_16_16_16_16, 8in32, gamma RGB, BGR1 swizzle).
+  stream.color = stream.type == 1;
+  stream.bytes_per_pixel = stream.color ? 4 : 2;
+  if ((depth || stream.color) && cvars::nui_synthesize_depth_frames) {
     auto heap = memory->LookupHeapByType(true, 0x1000);
     for (int i = 0; i < 2; ++i) {
       stream.frames[i] = memory->SystemHeapAlloc(0x40);
       stream.textures[i] = memory->SystemHeapAlloc(0x40);
       uint32_t pixels = 0;
-      heap->Alloc(stream.pitch * stream.height * 2, 0x1000,
+      const uint32_t pixel_bytes =
+          stream.pitch * stream.height * stream.bytes_per_pixel;
+      heap->Alloc(pixel_bytes, 0x1000,
                   kMemoryAllocationReserve | kMemoryAllocationCommit,
                   kMemoryProtectRead | kMemoryProtectWrite, false, &pixels);
       stream.pixels[i] = pixels;
+      if (stream.color && pixels) {
+        // A plain gray picture: B, G, R, X.
+        std::memset(memory->TranslateVirtual(pixels),
+                    cvars::nui_fake_color_byte & 0xFF, pixel_bytes);
+      }
       std::memset(memory->TranslateVirtual(stream.frames[i]), 0, 0x40);
       uint8_t* texture = memory->TranslateVirtual(stream.textures[i]);
       std::memset(texture, 0, 0x40);
@@ -904,14 +918,24 @@ void NuiImageStreamOpenReturn(cpu::ppc::PPCContext* ppc_context, void*, void*) {
       fetch.type = gpu::xenos::FetchConstantType::kTexture;
       fetch.pitch = stream.pitch >> 5;
       fetch.tiled = 0;
-      fetch.format = gpu::xenos::TextureFormat::k_16;
-      fetch.endianness = gpu::xenos::Endian::k8in16;
       fetch.base_address = pixels >> 12;
       fetch.size_2d.width = stream.width - 1;
       fetch.size_2d.height = stream.height - 1;
-      fetch.swizzle = 0x688;  // XYZW.
-      // Integer: D3DFMT 0x1A220058, which NUI's hand pointer checks for.
-      fetch.num_format = 1;
+      if (stream.color) {
+        fetch.format = gpu::xenos::TextureFormat::k_8_8_8_8_AS_16_16_16_16;
+        fetch.endianness = gpu::xenos::Endian::k8in32;
+        fetch.sign_x = gpu::xenos::TextureSign::kGamma;
+        fetch.sign_y = gpu::xenos::TextureSign::kGamma;
+        fetch.sign_z = gpu::xenos::TextureSign::kGamma;
+        fetch.swizzle = 0xA0A;  // ZYX1.
+        fetch.num_format = 0;
+      } else {
+        fetch.format = gpu::xenos::TextureFormat::k_16;
+        fetch.endianness = gpu::xenos::Endian::k8in16;
+        fetch.swizzle = 0x688;  // XYZW.
+        // Integer: D3DFMT 0x1A220058, which NUI's hand pointer checks for.
+        fetch.num_format = 1;
+      }
       fetch.dimension = gpu::xenos::DataDimension::k2DOrStacked;
       const uint32_t dwords[6] = {fetch.dword_0, fetch.dword_1, fetch.dword_2,
                                   fetch.dword_3, fetch.dword_4, fetch.dword_5};
@@ -924,7 +948,9 @@ void NuiImageStreamOpenReturn(cpu::ppc::PPCContext* ppc_context, void*, void*) {
       "Kinect: NuiImageStreamOpen(type {}, resolution {}, event {:08X}) -> "
       "stream {:08X}{}",
       stream.type, stream.resolution, stream.event, handle,
-      stream.frames[0] ? ", Xenia makes its depth frames" : "");
+      stream.frames[0] ? (stream.color ? ", Xenia makes its color frames"
+                                       : ", Xenia makes its depth frames")
+                       : "");
   std::lock_guard<std::mutex> lock(synthetic_streams_mutex);
   synthetic_streams[handle] = stream;
 }
@@ -983,15 +1009,18 @@ void NuiImageStreamGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
   const uint32_t width = stream.width, height = stream.height,
                  pitch = stream.pitch;
   const uint32_t frame_number = stream.frame_number;
+  const bool color = stream.color;
   lock.unlock();
-  memory->TriggerPhysicalMemoryCallbacks(
-      xe::global_critical_region::AcquireDirect(), pixels, pitch * 2 * height,
-      true, true);
-  DrawDepthImage(memory->TranslateVirtual<uint8_t*>(pixels), width, height,
-                 pitch * 2);
+  if (!color) {
+    memory->TriggerPhysicalMemoryCallbacks(
+        xe::global_critical_region::AcquireDirect(), pixels, pitch * 2 * height,
+        true, true);
+    DrawDepthImage(memory->TranslateVirtual<uint8_t*>(pixels), width, height,
+                   pitch * 2);
+  }
   if (frame_number <= 2) {
-    XELOGI("Kinect: made depth frame {} ({}x{}) for stream {:08X}",
-           frame_number, width, height, handle);
+    XELOGI("Kinect: made {} frame {} ({}x{}) for stream {:08X}",
+           color ? "color" : "depth", frame_number, width, height, handle);
   }
   xe::store_and_swap<uint32_t>(memory->TranslateVirtual(out_ptr), frame_ptr);
   ppc_context->r[3] = 0;  // S_OK.
