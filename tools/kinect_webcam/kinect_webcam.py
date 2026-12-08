@@ -104,8 +104,11 @@ def main():
                         help="webcam horizontal field of view in degrees (default 60)")
     parser.add_argument("--hip-height", type=float, default=0.0,
                         help="hip height relative to the virtual sensor, meters (default 0)")
-    parser.add_argument("--distance", type=float, default=0.0,
-                        help="fixed distance to the player in meters (default: estimate)")
+    parser.add_argument("--distance", type=float, default=2.2,
+                        help="distance the game sees you at, meters (default 2.2; 0 estimates it "
+                             "from your shoulder width)")
+    parser.add_argument("--hold", type=float, default=0.7,
+                        help="seconds to keep the last pose when tracking drops (default 0.7)")
     parser.add_argument("--mirror", action="store_true", help="flip left and right")
     parser.add_argument("--no-preview", action="store_true", help="don't show the preview window")
     parser.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
@@ -134,6 +137,8 @@ def main():
     mirror = args.mirror
     distance = 2.2
     sent = 0
+    last_joints = None
+    last_tracked_time = 0.0
     last_time = time.time()
     fps = 0.0
     print(f"Sending Kinect skeletons to 127.0.0.1:{args.port}. Q or Esc quits, M flips left/right.")
@@ -151,7 +156,7 @@ def main():
         if result.pose_world_landmarks and result.pose_landmarks:
             lm = result.pose_landmarks.landmark
             visible = min(lm[LEFT_SHOULDER].visibility, lm[RIGHT_SHOULDER].visibility)
-            if visible > 0.5:
+            if visible > 0.3:
                 tracked = True
                 joints = to_kinect_joints(result.pose_world_landmarks)
                 if mirror:
@@ -174,6 +179,19 @@ def main():
                 joints[:, 0] += offset_x
                 joints[:, 1] += args.hip_height
                 joints[:, 2] += distance
+                # Light smoothing against webcam jitter.
+                if last_joints is not None:
+                    joints = last_joints + (joints - last_joints) * 0.6
+                last_joints = joints
+                last_tracked_time = time.time()
+
+        # Short dropouts keep the last pose so the game doesn't lose the player.
+        if not tracked and last_joints is not None and \
+                time.time() - last_tracked_time < args.hold:
+            tracked = True
+            joints = last_joints
+        if not tracked:
+            last_joints = None
 
         packet = b"KNCT" + struct.pack("<II", 1, 1 if tracked else 0) + joints.astype("<f4").tobytes()
         sock.sendto(packet, target)
