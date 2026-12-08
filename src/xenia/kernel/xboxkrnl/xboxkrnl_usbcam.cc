@@ -427,8 +427,8 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
   static const char* const source_names[] = {"no player", "fake player",
                                              "webcam player"};
   if (source != last_source || frame_number <= 3) {
-    XELOGI("Kinect: skeleton frame {} into {:08X}: {}", frame_number,
-           frame_ptr, source_names[source]);
+    XELOGI("Kinect: skeleton frame {} into {:08X}: {}", frame_number, frame_ptr,
+           source_names[source]);
     last_source = source;
   }
   if (frame_number % 60 == 0 && source != 0) {
