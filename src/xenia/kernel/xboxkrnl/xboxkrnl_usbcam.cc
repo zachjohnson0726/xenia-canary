@@ -83,6 +83,18 @@ DEFINE_int32(nui_skeleton_udp_port, 0,
              "(the Kinect webcam tool) sends joints. 0 turns it off. Its "
              "skeleton replaces the fake player while it is sending.",
              "Kinect");
+DEFINE_string(
+    nui_depth_frame_function, "",
+    "Kinect research: guest address of the title's helper that fetches "
+    "a NUI image frame (hex, 82A545B8 for Kinect Adventures). Xenia "
+    "then draws the player from the skeleton into each depth frame, "
+    "with player index 1, so the depth picture matches the skeleton.",
+    "Kinect");
+DEFINE_int32(
+    nui_depth_background_mm, 3500,
+    "Kinect research: distance in millimeters of the empty room behind "
+    "the player in drawn depth frames.",
+    "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
@@ -376,6 +388,181 @@ bool GetNetworkSkeleton(float joints[][3]) {
   return true;
 }
 
+// The skeleton last given to the title, for drawing depth frames.
+struct DrawnSkeleton {
+  std::mutex mutex;
+  bool valid = false;
+  float joints[kSkeletonJointCount][3] = {};
+};
+DrawnSkeleton drawn_skeleton;
+
+// Draws the room and the player into a 16-bit NUI depth frame: each pixel is
+// (millimeters << 3) | player index, big-endian, 320x240 at the NUI depth
+// camera's focal length.
+void DrawDepthImage(uint8_t* pixels, uint32_t width, uint32_t height,
+                    uint32_t pitch_bytes) {
+  const uint16_t background = static_cast<uint16_t>(
+      std::clamp(cvars::nui_depth_background_mm, 400, 8000) << 3);
+  std::vector<uint16_t> depth(size_t(width) * height, background);
+
+  float joints[kSkeletonJointCount][3];
+  bool valid;
+  {
+    std::lock_guard<std::mutex> lock(drawn_skeleton.mutex);
+    valid = drawn_skeleton.valid;
+    std::memcpy(joints, drawn_skeleton.joints, sizeof(joints));
+  }
+  if (valid) {
+    // NuiTransformSkeletonToDepthImage at 320x240, scaled to this size.
+    const float focal = 285.63f * (float(width) / 320.0f);
+    auto project = [&](const float* p, float& u, float& v) {
+      const float z = std::max(p[2], 0.3f);
+      u = float(width) * 0.5f + p[0] * focal / z;
+      v = float(height) * 0.5f - p[1] * focal / z;
+    };
+    struct Bone {
+      int a, b;
+      float radius;
+    };
+    static const Bone kBones[] = {
+        {0, 1, 0.15f},  {1, 2, 0.16f},   {2, 3, 0.06f},   {3, 3, 0.11f},
+        {2, 4, 0.07f},  {4, 5, 0.06f},   {5, 6, 0.05f},   {6, 7, 0.05f},
+        {2, 8, 0.07f},  {8, 9, 0.06f},   {9, 10, 0.05f},  {10, 11, 0.05f},
+        {0, 12, 0.09f}, {12, 13, 0.08f}, {13, 14, 0.06f}, {14, 15, 0.05f},
+        {0, 16, 0.09f}, {16, 17, 0.08f}, {17, 18, 0.06f}, {18, 19, 0.05f},
+        {4, 12, 0.10f}, {8, 16, 0.10f},
+    };
+    for (const Bone& bone : kBones) {
+      float ua, va, ub, vb;
+      project(joints[bone.a], ua, va);
+      project(joints[bone.b], ub, vb);
+      const float za = std::max(joints[bone.a][2], 0.3f);
+      const float zb = std::max(joints[bone.b][2], 0.3f);
+      const float ra = bone.radius * focal / za;
+      const float rb = bone.radius * focal / zb;
+      const float r = std::max(ra, rb);
+      const int x0 = std::max(0, int(std::floor(std::min(ua, ub) - r)));
+      const int x1 =
+          std::min(int(width) - 1, int(std::ceil(std::max(ua, ub) + r)));
+      const int y0 = std::max(0, int(std::floor(std::min(va, vb) - r)));
+      const int y1 =
+          std::min(int(height) - 1, int(std::ceil(std::max(va, vb) + r)));
+      const float du = ub - ua, dv = vb - va;
+      const float length2 = du * du + dv * dv;
+      for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+          float t = 0.0f;
+          if (length2 > 1e-6f) {
+            t = std::clamp(((x - ua) * du + (y - va) * dv) / length2, 0.0f,
+                           1.0f);
+          }
+          const float px = ua + du * t - x, py = va + dv * t - y;
+          const float radius = ra + (rb - ra) * t;
+          const float d2 = px * px + py * py;
+          if (d2 > radius * radius) {
+            continue;
+          }
+          // Round surface: nearer in the middle of the limb.
+          const float z_center = za + (zb - za) * t;
+          const float bulge =
+              bone.radius *
+              std::sqrt(std::max(0.0f, 1.0f - d2 / (radius * radius)));
+          const int mm =
+              std::clamp(int((z_center - bulge) * 1000.0f), 400, 8000);
+          const uint16_t value = static_cast<uint16_t>((mm << 3) | 1);
+          uint16_t& pixel = depth[size_t(y) * width + x];
+          if ((pixel & 7) == 0 || value < pixel) {
+            pixel = value;
+          }
+        }
+      }
+    }
+  }
+  for (uint32_t y = 0; y < height; ++y) {
+    uint8_t* row = pixels + size_t(y) * pitch_bytes;
+    for (uint32_t x = 0; x < width; ++x) {
+      xe::store_and_swap<uint16_t>(row + x * 2, depth[size_t(y) * width + x]);
+    }
+  }
+}
+
+// Draws the player into the depth texture of a NUI image frame. The frame's
+// texture is at +0x14; its fetch constant is at texture +0x1C.
+void DrawDepthFrame(uint32_t frame_ptr) {
+  auto memory = kernel_memory();
+  const uint8_t* frame = memory->TranslateVirtual<const uint8_t*>(frame_ptr);
+  const uint32_t texture_ptr = xe::load_and_swap<uint32_t>(frame + 0x14);
+  if (!texture_ptr) {
+    return;
+  }
+  const uint8_t* texture =
+      memory->TranslateVirtual<const uint8_t*>(texture_ptr);
+  const uint32_t dword0 = xe::load_and_swap<uint32_t>(texture + 0x1C);
+  const uint32_t dword1 = xe::load_and_swap<uint32_t>(texture + 0x20);
+  const uint32_t dword2 = xe::load_and_swap<uint32_t>(texture + 0x24);
+  const uint32_t width = (dword2 & 0x1FFF) + 1;
+  const uint32_t height = ((dword2 >> 13) & 0x1FFF) + 1;
+  const uint32_t pitch = ((dword0 >> 22) & 0x1FF) * 32;
+  const bool tiled = (dword0 >> 31) != 0;
+  const uint32_t base = dword1 & 0xFFFFF000;
+  static std::atomic<int> logged{0};
+  if (logged.fetch_add(1) < 4) {
+    XELOGI(
+        "Kinect: image frame {:08X} type {} resolution {} texture {:08X} "
+        "{}x{} pitch {} format {} {} base {:08X}",
+        frame_ptr, xe::load_and_swap<uint32_t>(frame + 0x0C),
+        xe::load_and_swap<uint32_t>(frame + 0x10), texture_ptr, width, height,
+        pitch, dword1 & 0x3F, tiled ? "tiled" : "linear", base);
+  }
+  // Only a linear 16-bit frame (texture format 24 is k_16, 10 is k_8_8).
+  const uint32_t format = dword1 & 0x3F;
+  if (tiled || !base || (format != 24 && format != 10) || width > 640 ||
+      height > 480 || pitch < width) {
+    return;
+  }
+  uint8_t* pixels = memory->TranslatePhysical<uint8_t*>(base);
+  DrawDepthImage(pixels, width, height, pitch * 2);
+}
+
+// Replaces Kinect Adventures' image frame helper 82A545B8(out, index): the
+// same caching and NuiImageStreamGetNextFrame call, then the player is drawn
+// into new depth frames (index 1).
+void NuiImageFrameOverride(cpu::ppc::PPCContext* ppc_context, void*, void*) {
+  constexpr uint32_t kHandleTable = 0x83AD31AC;
+  constexpr uint32_t kFrameCache = 0x83AD31B8;
+  constexpr uint32_t kNuiImageStreamGetNextFrame = 0x82D28FB8;
+  auto memory = kernel_memory();
+  const uint32_t out_ptr = static_cast<uint32_t>(ppc_context->r[3]);
+  const uint32_t index = static_cast<uint32_t>(ppc_context->r[4]);
+  const uint32_t handle = xe::load_and_swap<uint32_t>(
+      memory->TranslateVirtual(kHandleTable + index * 4));
+  if (handle == 0xFFFFFFFF) {
+    ppc_context->r[3] = 0;
+    return;
+  }
+  uint8_t* cache = memory->TranslateVirtual<uint8_t*>(kFrameCache + index * 4);
+  const uint32_t cached = xe::load_and_swap<uint32_t>(cache);
+  if (cached) {
+    xe::store_and_swap<uint32_t>(memory->TranslateVirtual(out_ptr), cached);
+    ppc_context->r[3] = 1;
+    return;
+  }
+  uint64_t args[] = {handle, 0, out_ptr};
+  const uint32_t result =
+      static_cast<uint32_t>(kernel_state()->processor()->Execute(
+          ppc_context->thread_state, kNuiImageStreamGetNextFrame, args, 3));
+  const bool ok = int32_t(result) >= 0;
+  if (ok) {
+    const uint32_t frame_ptr =
+        xe::load_and_swap<uint32_t>(memory->TranslateVirtual(out_ptr));
+    xe::store_and_swap<uint32_t>(cache, frame_ptr);
+    if (index == 1 && frame_ptr) {
+      DrawDepthFrame(frame_ptr);
+    }
+  }
+  ppc_context->r[3] = ok ? 1 : 0;
+}
+
 // Replaces the title's NuiSkeletonGetNextFrame(timeout_ms, frame): delivers a
 // frame about every 33 ms, waiting up to the timeout for the next one.
 void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
@@ -421,6 +608,20 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
   } else if (cvars::nui_fake_skeleton) {
     FillFakeSkeleton(frame + kSkeletonDataOffset, frame_number);
   }
+  {
+    // Keep the delivered skeleton for drawing depth frames.
+    std::lock_guard<std::mutex> drawn_lock(drawn_skeleton.mutex);
+    drawn_skeleton.valid = from_webcam || cvars::nui_fake_skeleton;
+    if (drawn_skeleton.valid) {
+      const uint8_t* data = frame + kSkeletonDataOffset;
+      for (uint32_t i = 0; i < kSkeletonJointCount; ++i) {
+        for (uint32_t axis = 0; axis < 3; ++axis) {
+          drawn_skeleton.joints[i][axis] =
+              xe::load_and_swap<float>(data + 0x20 + i * 16 + axis * 4);
+        }
+      }
+    }
+  }
   // Log the source whenever it changes, and the hands every 2 seconds.
   static int last_source = -1;
   const int source = from_webcam ? 2 : (cvars::nui_fake_skeleton ? 1 : 0);
@@ -463,6 +664,13 @@ void RegisterNuiOverrides() {
                                           NuiSkeletonGetNextFrameOverride,
                                           nullptr, nullptr));
     XELOGI("Kinect: answering NuiSkeletonGetNextFrame at {:08X}", address);
+    if (cvars::nui_depth_frame_function == "82A545B8") {
+      processor->OverrideGuestFunction(
+          0x82A545B8,
+          processor->DefineBuiltin("NuiImageFrame", NuiImageFrameOverride,
+                                   nullptr, nullptr));
+      XELOGI("Kinect: drawing the player into depth frames (82A545B8)");
+    }
     if (cvars::nui_skeleton_udp_port > 0) {
       std::thread(SkeletonReceiverMain, cvars::nui_skeleton_udp_port).detach();
     }
