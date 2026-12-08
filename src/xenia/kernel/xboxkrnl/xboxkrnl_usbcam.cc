@@ -95,6 +95,13 @@ DEFINE_int32(
     "Kinect research: distance in millimeters of the empty room behind "
     "the player in drawn depth frames.",
     "Kinect");
+DEFINE_int32(nui_force_skeleton_mode, -1,
+             "Kinect research: Kinect Adventures only. Value written to the "
+             "title's skeleton processing mode (83AB9FA8) before each skeleton "
+             "frame: 2 runs its per-player step, 1 NuiTransformSmooth, 0 "
+             "nothing. -1 leaves it alone. The mode and player slot are logged "
+             "when they change.",
+             "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
