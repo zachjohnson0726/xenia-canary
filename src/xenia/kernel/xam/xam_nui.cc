@@ -445,6 +445,13 @@ dword_result_t XamReadBiometricData_entry(dword_t unk1, dword_t unk2,
 }
 DECLARE_XAM_EXPORT1(XamReadBiometricData, kNone, kStub);
 
+// The Kinect microphone array: there is none.
+dword_result_t XamVoiceGetMicArrayAudioEx_entry(dword_t unk1, dword_t unk2,
+                                                dword_t unk3, dword_t unk4) {
+  return X_ERROR_DEVICE_NOT_CONNECTED;
+}
+DECLARE_XAM_EXPORT1(XamVoiceGetMicArrayAudioEx, kNone, kStub);
+
 dword_result_t XamCacheOpenFile_entry(dword_t unk1, dword_t unk2, dword_t unk3,
                                       dword_t unk4) {
   return X_ERROR_FILE_NOT_FOUND;

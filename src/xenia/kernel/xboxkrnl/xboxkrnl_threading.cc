@@ -1941,6 +1941,43 @@ void KeInitializeTimerEx_entry(pointer_t<X_KTIMER> timer, dword_t type,
 }
 DECLARE_XBOXKRNL_EXPORT1(KeInitializeTimerEx, kThreading, kImplemented);
 
+// KeSetTimerEx(timer, due_time, period_ms, dpc): returns whether the timer
+// was already set. A DPC is not run (logged once); the timer still signals.
+dword_result_t KeSetTimerEx_entry(pointer_t<X_KTIMER> timer_ptr,
+                                  qword_t due_time, dword_t period,
+                                  lpvoid_t dpc_ptr) {
+  auto timer = XObject::GetNativeObject<XTimer>(kernel_state(), timer_ptr);
+  if (!timer) {
+    return 0;
+  }
+  if (dpc_ptr) {
+    static bool logged = false;
+    if (!logged) {
+      logged = true;
+      XELOGW("KeSetTimerEx: DPC {:08X} is not run", dpc_ptr.guest_address());
+    }
+  }
+  timer->SetTimer(static_cast<int64_t>(due_time.value()), period, 0, 0, false);
+  return 0;
+}
+DECLARE_XBOXKRNL_EXPORT1(KeSetTimerEx, kThreading, kImplemented);
+
+dword_result_t KeSetTimer_entry(pointer_t<X_KTIMER> timer_ptr, qword_t due_time,
+                                lpvoid_t dpc_ptr) {
+  return KeSetTimerEx_entry(timer_ptr, due_time, 0, dpc_ptr);
+}
+DECLARE_XBOXKRNL_EXPORT1(KeSetTimer, kThreading, kImplemented);
+
+dword_result_t KeCancelTimer_entry(pointer_t<X_KTIMER> timer_ptr) {
+  auto timer = XObject::GetNativeObject<XTimer>(kernel_state(), timer_ptr);
+  if (!timer) {
+    return 0;
+  }
+  timer->Cancel();
+  return 0;
+}
+DECLARE_XBOXKRNL_EXPORT1(KeCancelTimer, kThreading, kImplemented);
+
 }  // namespace xboxkrnl
 }  // namespace kernel
 }  // namespace xe

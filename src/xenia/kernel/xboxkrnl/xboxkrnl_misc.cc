@@ -182,6 +182,11 @@ dword_result_t EtxProducerRegister_entry(dword_t unk1, dword_t unk2,
 }
 DECLARE_XBOXKRNL_EXPORT1(EtxProducerRegister, kNone, kStub);
 
+dword_result_t EtxProducerUnregister_entry(dword_t unk1) {
+  return X_STATUS_SUCCESS;
+}
+DECLARE_XBOXKRNL_EXPORT1(EtxProducerUnregister, kNone, kStub);
+
 dword_result_t IoDismountVolumeByFileHandle_entry(dword_t file_handle) {
   return X_STATUS_SUCCESS;
 }
