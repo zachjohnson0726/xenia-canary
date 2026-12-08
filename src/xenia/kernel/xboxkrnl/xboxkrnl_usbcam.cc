@@ -644,6 +644,31 @@ void NuiSkeletonGetNextFrameOverride(cpu::ppc::PPCContext* ppc_context,
         joint(3, 2), joint(7, 0), joint(7, 1), joint(7, 2), joint(11, 0),
         joint(11, 1), joint(11, 2));
   }
+  if (cvars::nui_depth_frame_function == "82A545B8") {
+    // Kinect Adventures: watch (and optionally set) its skeleton mode and
+    // first player slot.
+    auto memory = kernel_memory();
+    uint8_t* mode_ptr = memory->TranslateVirtual<uint8_t*>(0x83AB9FA8);
+    if (cvars::nui_force_skeleton_mode >= 0) {
+      xe::store_and_swap<uint32_t>(mode_ptr,
+                                   uint32_t(cvars::nui_force_skeleton_mode));
+    }
+    const uint8_t* slots = memory->TranslateVirtual<const uint8_t*>(0x83AC0C80);
+    const uint32_t mode = xe::load_and_swap<uint32_t>(mode_ptr);
+    const uint32_t slot0 = xe::load_and_swap<uint32_t>(slots);
+    const uint32_t slot0_id = xe::load_and_swap<uint32_t>(slots + 8);
+    const uint32_t slot1 = xe::load_and_swap<uint32_t>(slots + 0x40);
+    static uint32_t last[4] = {~0u, ~0u, ~0u, ~0u};
+    if (mode != last[0] || slot0 != last[1] || slot0_id != last[2] ||
+        slot1 != last[3]) {
+      XELOGI("Kinect: frame {} mode {} slot0 state {} id {:08X} slot1 state {}",
+             frame_number, mode, slot0, slot0_id, slot1);
+      last[0] = mode;
+      last[1] = slot0;
+      last[2] = slot0_id;
+      last[3] = slot1;
+    }
+  }
   ppc_context->r[3] = 0;  // S_OK.
 }
 
