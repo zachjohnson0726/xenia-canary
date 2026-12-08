@@ -111,6 +111,8 @@ def main():
     parser.add_argument("--side-gain", type=float, default=2.5,
                         help="how much bigger sideways steps look to the game (default 2.5; "
                              "[ and ] change it while running)")
+    parser.add_argument("--countdown", type=float, default=5.0,
+                        help="seconds to walk to your spot before it is set (default 5)")
     parser.add_argument("--hold", type=float, default=0.7,
                         help="seconds to keep the last pose when tracking drops (default 0.7)")
     parser.add_argument("--mirror", action="store_true", help="flip left and right")
@@ -144,6 +146,8 @@ def main():
     last_joints = None
     last_tracked_time = 0.0
     calibration = None
+    previous_calibration = None
+    spot_time = time.time() + args.countdown
     side_gain = args.side_gain
     last_time = time.time()
     fps = 0.0
@@ -181,7 +185,10 @@ def main():
                 shoulder_width = math.hypot((ls.x - rs.x) * width, (ls.y - rs.y) * height)
                 torso = float(np.linalg.norm(hip_px - shoulder_px))
                 anchor = hip_px if hips_visible else shoulder_px
-                if calibration is None or calibration["frames"] < 15:
+                if calibration is None and time.time() < spot_time:
+                    # Countdown: keep the last spot (or the frame center) until it ends.
+                    pass
+                elif calibration is None or calibration["frames"] < 15:
                     if calibration is None:
                         calibration = {"frames": 0, "torso": 0.0, "width": 0.0, "x": 0.0,
                                        "hip_y": 0.0, "shoulder_y": 0.0, "hips": hips_visible}
@@ -194,7 +201,9 @@ def main():
                     c["x"] += (anchor[0] - c["x"]) * k
                     c["shoulder_y"] += (shoulder_px[1] - c["shoulder_y"]) * k
                     c["hips"] = c["hips"] and hips_visible
-                c = calibration
+                c = calibration or previous_calibration or {
+                    "frames": 0, "torso": torso, "width": shoulder_width, "x": width * 0.5,
+                    "hip_y": hip_px[1], "shoulder_y": shoulder_px[1], "hips": hips_visible}
                 if hips_visible and c["hips"] and c["torso"] > 5:
                     scale = c["torso"] / max(torso, 1.0)
                     ref_y = c["hip_y"]
@@ -241,9 +250,12 @@ def main():
             # Flip before drawing text so the text reads normally.
             preview = cv2.flip(preview, 1)
             status = "TRACKED" if tracked else "no player"
-            if tracked and calibration is not None and calibration["frames"] < 15:
-                status = "SETTING SPOT"
             color = (0, 200, 0) if tracked else (0, 0, 255)
+            if calibration is None and time.time() < spot_time:
+                status = f"GO TO YOUR SPOT {spot_time - time.time():.0f}"
+                color = (0, 200, 255)
+            elif tracked and (calibration is None or calibration["frames"] < 15):
+                status = "SETTING SPOT"
             cv2.putText(preview, f"{status}  camera {camera}  {distance:.1f} m  side x{side_gain:.1f}  {fps:.0f} fps"
                         f"{'  mirrored' if mirror else ''}",
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
@@ -259,8 +271,11 @@ def main():
                 side_gain = max(0.5, min(6.0, side_gain + (0.5 if key == ord("]") else -0.5)))
                 print(f"Sideways gain {side_gain:.1f}")
             if key == ord("k"):
+                previous_calibration = calibration
                 calibration = None
-                print("Recalibrating: stand where you want to play.")
+                spot_time = time.time() + args.countdown
+                print(f"Walk to the middle of your play area: setting your spot in "
+                      f"{args.countdown:.0f} seconds.")
             if key == ord("c"):
                 # Try the next camera numbers until one opens.
                 for step in range(1, 6):
