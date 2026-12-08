@@ -102,6 +102,11 @@ DEFINE_int32(nui_force_skeleton_mode, -1,
              "nothing. -1 leaves it alone. The mode and player slot are logged "
              "when they change.",
              "Kinect");
+DEFINE_bool(nui_depth_draw, true,
+            "Kinect research: with nui_depth_frame_function, draw the player "
+            "into depth frames. Off only logs what the title's NUI code made "
+            "of the camera data.",
+            "Kinect");
 DEFINE_int32(nui_pscam_state, -1,
              "Kinect research: camera state PsCamDeviceRequest reports for "
              "request 0. -1, the default, leaves the state untouched.",
@@ -528,7 +533,39 @@ void DrawDepthFrame(uint32_t frame_ptr) {
     return;
   }
   uint8_t* pixels = memory->TranslatePhysical<uint8_t*>(base);
-  DrawDepthImage(pixels, width, height, pitch * 2);
+  // Log what the NUI code made of the camera data: center pixel, range and
+  // pixels with a player index.
+  static uint32_t frames_seen = 0;
+  if (frames_seen < 5 || frames_seen % 300 == 0) {
+    uint32_t min_mm = 0xFFFF, max_mm = 0, zero = 0, players = 0;
+    for (uint32_t y = 0; y < height; ++y) {
+      for (uint32_t x = 0; x < width; ++x) {
+        const uint16_t v =
+            xe::load_and_swap<uint16_t>(pixels + y * pitch * 2 + x * 2);
+        const uint32_t mm = v >> 3;
+        if (!mm) {
+          ++zero;
+        } else {
+          min_mm = std::min(min_mm, mm);
+          max_mm = std::max(max_mm, mm);
+        }
+        if (v & 7) {
+          ++players;
+        }
+      }
+    }
+    const uint16_t center = xe::load_and_swap<uint16_t>(
+        pixels + (height / 2) * pitch * 2 + (width / 2) * 2);
+    XELOGI(
+        "Kinect: NUI depth frame {}: center {:04X} ({} mm, player {}), "
+        "{}-{} mm, {} empty, {} player pixels",
+        frames_seen, center, center >> 3, center & 7, min_mm, max_mm, zero,
+        players);
+  }
+  ++frames_seen;
+  if (cvars::nui_depth_draw) {
+    DrawDepthImage(pixels, width, height, pitch * 2);
+  }
 }
 
 // Replaces Kinect Adventures' image frame helper 82A545B8(out, index): the
