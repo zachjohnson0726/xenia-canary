@@ -108,6 +108,9 @@ def main():
     parser.add_argument("--distance", type=float, default=2.2,
                         help="distance the game sees you at where you stood when the tool started "
                              "(or when you pressed K), meters (default 2.2)")
+    parser.add_argument("--side-gain", type=float, default=2.5,
+                        help="how much bigger sideways steps look to the game (default 2.5; "
+                             "[ and ] change it while running)")
     parser.add_argument("--hold", type=float, default=0.7,
                         help="seconds to keep the last pose when tracking drops (default 0.7)")
     parser.add_argument("--mirror", action="store_true", help="flip left and right")
@@ -141,6 +144,7 @@ def main():
     last_joints = None
     last_tracked_time = 0.0
     calibration = None
+    side_gain = args.side_gain
     last_time = time.time()
     fps = 0.0
     print(f"Sending Kinect skeletons to 127.0.0.1:{args.port}. Q or Esc quits, M flips left/right.")
@@ -179,7 +183,7 @@ def main():
                 anchor = hip_px if hips_visible else shoulder_px
                 if calibration is None or calibration["frames"] < 15:
                     if calibration is None:
-                        calibration = {"frames": 0, "torso": 0.0, "width": 0.0,
+                        calibration = {"frames": 0, "torso": 0.0, "width": 0.0, "x": 0.0,
                                        "hip_y": 0.0, "shoulder_y": 0.0, "hips": hips_visible}
                     c = calibration
                     c["frames"] += 1
@@ -187,6 +191,7 @@ def main():
                     c["torso"] += (torso - c["torso"]) * k
                     c["width"] += (shoulder_width - c["width"]) * k
                     c["hip_y"] += (hip_px[1] - c["hip_y"]) * k
+                    c["x"] += (anchor[0] - c["x"]) * k
                     c["shoulder_y"] += (shoulder_px[1] - c["shoulder_y"]) * k
                     c["hips"] = c["hips"] and hips_visible
                 c = calibration
@@ -198,7 +203,8 @@ def main():
                     ref_y = c["shoulder_y"] if not hips_visible else c["hip_y"]
                 target_distance = min(max(args.distance * scale, 0.8), 4.5)
                 distance += (target_distance - distance) * 0.35
-                offset_x = -(anchor[0] / width - 0.5) * width / focal * distance
+                # Sideways from the starting spot, made bigger so small rooms work.
+                offset_x = -(anchor[0] - c["x"]) / focal * distance * side_gain
                 if mirror:
                     offset_x = -offset_x
                 offset_y = (ref_y - anchor[1]) / focal * distance
@@ -238,10 +244,10 @@ def main():
             if tracked and calibration is not None and calibration["frames"] < 15:
                 status = "SETTING SPOT"
             color = (0, 200, 0) if tracked else (0, 0, 255)
-            cv2.putText(preview, f"{status}  camera {camera}  {distance:.1f} m  {fps:.0f} fps"
+            cv2.putText(preview, f"{status}  camera {camera}  {distance:.1f} m  side x{side_gain:.1f}  {fps:.0f} fps"
                         f"{'  mirrored' if mirror else ''}",
                         (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
-            cv2.putText(preview, "Q/Esc quit  M flip  C camera  K set my spot", (10, height - 12),
+            cv2.putText(preview, "Q quit  M flip  C camera  K set spot  [ ] sideways", (10, height - 12),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
             cv2.imshow("Kinect webcam -> Xenia", preview)
             key = cv2.waitKey(1) & 0xFF
@@ -249,6 +255,9 @@ def main():
                 break
             if key == ord("m"):
                 mirror = not mirror
+            if key in (ord("["), ord("]")):
+                side_gain = max(0.5, min(6.0, side_gain + (0.5 if key == ord("]") else -0.5)))
+                print(f"Sideways gain {side_gain:.1f}")
             if key == ord("k"):
                 calibration = None
                 print("Recalibrating: stand where you want to play.")
