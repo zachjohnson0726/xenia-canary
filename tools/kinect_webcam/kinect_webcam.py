@@ -48,7 +48,7 @@ def mid(a, b):
     return (a + b) * 0.5
 
 
-def to_kinect_joints(world):
+def to_kinect_joints(world, reach_gain=1.0):
     """MediaPipe world landmarks (meters, origin between the hips, y down,
     x to the image's right) to 20 Kinect joints relative to the hip center
     (y up, x to the sensor's left, z away from the sensor)."""
@@ -69,7 +69,15 @@ def to_kinect_joints(world):
         p[LEFT_HIP], p[LEFT_KNEE], p[LEFT_ANKLE], p[LEFT_FOOT],
         p[RIGHT_HIP], p[RIGHT_KNEE], p[RIGHT_ANKLE], p[RIGHT_FOOT],
     ]
-    return np.array(joints, dtype=np.float32) - hip_center
+    joints = np.array(joints, dtype=np.float32) - hip_center
+    # A webcam judges how far a hand reaches toward the screen poorly: make
+    # forward/back arm movement bigger (dart throws, bowling, punches).
+    if reach_gain != 1.0:
+        for shoulder, arm in ((4, (5, 6, 7)), (8, (9, 10, 11))):
+            base = joints[shoulder, 2]
+            for i in arm:
+                joints[i, 2] = base + (joints[i, 2] - base) * reach_gain
+    return joints
 
 
 def estimate_distance(image_landmarks, world, frame_width, fov_degrees):
@@ -157,6 +165,9 @@ def main():
                         help="where the snapshot goes (default webcam_snapshot.jpg)")
     parser.add_argument("--countdown", type=float, default=5.0,
                         help="seconds to walk to your spot before it is set (default 5)")
+    parser.add_argument("--reach-gain", type=float, default=1.8,
+                        help="How much bigger to make arm movement toward and "
+                             "away from the screen (default 1.8)")
     parser.add_argument("--smooth", type=float, default=1.2,
                         help="How steady the joints are when you hold still: "
                              "lower is steadier, higher follows faster "
@@ -218,7 +229,8 @@ def main():
             visible = min(lm[LEFT_SHOULDER].visibility, lm[RIGHT_SHOULDER].visibility)
             if visible > 0.3:
                 tracked = True
-                joints = to_kinect_joints(result.pose_world_landmarks)
+                joints = to_kinect_joints(result.pose_world_landmarks,
+                                          args.reach_gain)
                 if mirror:
                     joints[:, 0] *= -1.0
                     joints = joints[[0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7,

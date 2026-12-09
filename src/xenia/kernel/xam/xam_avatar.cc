@@ -8,6 +8,9 @@
  */
 
 #include "xenia/kernel/xam/xam_avatar.h"
+
+#include <cstring>
+
 #include "xenia/base/logging.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_private.h"
@@ -16,6 +19,12 @@ DEFINE_bool(allow_avatar_initialization, false,
             "Enable Avatar Initialization\n"
             "Only set true when testing Avatar games. Certain games may crash "
             "due to requirement of full avatar implementation.",
+            "Kernel");
+
+DEFINE_bool(avatar_assets_empty_success, false,
+            "Answer avatar asset requests with an empty avatar that loaded "
+            "fine instead of a failure. For titles that wait forever for a "
+            "player's avatar to load (Kinect Sports: Season Two).",
             "Kernel");
 
 namespace xe {
@@ -128,8 +137,11 @@ DECLARE_XAM_EXPORT1(XamAvatarGetManifestsByXuid, kAvatars, kStub)
 dword_result_t XamAvatarGetAssetsResultSize_entry(
     dword_t avatar_component_mask, lpdword_t result_buffer_size_ptr,
     lpdword_t gpu_resource_buffer_size_ptr) {
-  *result_buffer_size_ptr = 0;
-  *gpu_resource_buffer_size_ptr = 0;
+  // With empty avatars, ask for small buffers that get filled with zeros (no
+  // components, no GPU resources).
+  *result_buffer_size_ptr = cvars::avatar_assets_empty_success ? 0x1000 : 0;
+  *gpu_resource_buffer_size_ptr =
+      cvars::avatar_assets_empty_success ? 0x1000 : 0;
 
   return X_STATUS_SUCCESS;
 }
@@ -140,6 +152,24 @@ dword_result_t XamAvatarGetAssets_entry(
     dword_t avatar_component_mask, dword_t flags, lpdword_t result_buffer_ptr,
     lpdword_t gpu_resource_buffer_ptr,
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
+  if (cvars::avatar_assets_empty_success) {
+    if (result_buffer_ptr) {
+      std::memset(reinterpret_cast<void*>(result_buffer_ptr.host_address()), 0,
+                  0x1000);
+    }
+    if (gpu_resource_buffer_ptr) {
+      std::memset(
+          reinterpret_cast<void*>(gpu_resource_buffer_ptr.host_address()), 0,
+          0x1000);
+    }
+    XELOGI("XamAvatarGetAssets: answering with an empty avatar");
+    if (overlapped_ptr) {
+      kernel_state()->CompleteOverlappedImmediateEx(overlapped_ptr,
+                                                    X_ERROR_SUCCESS, 0, 0);
+      return X_ERROR_IO_PENDING;
+    }
+    return X_ERROR_SUCCESS;
+  }
   // 58410907 doesn't crash if we return failure.
   if (overlapped_ptr) {
     kernel_state()->CompleteOverlappedImmediateEx(
