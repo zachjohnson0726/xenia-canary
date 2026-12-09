@@ -165,6 +165,10 @@ def main():
                         help="where the snapshot goes (default webcam_snapshot.jpg)")
     parser.add_argument("--countdown", type=float, default=5.0,
                         help="seconds to walk to your spot before it is set (default 5)")
+    parser.add_argument("--min-visibility", type=float, default=0.65,
+                        help="How clearly a body must be seen to count as a "
+                             "player, 0 to 1 (default 0.65); raise it if "
+                             "furniture gets tracked")
     parser.add_argument("--reach-gain", type=float, default=1.8,
                         help="How much bigger to make arm movement toward and "
                              "away from the screen (default 1.8)")
@@ -196,8 +200,8 @@ def main():
         return 1
 
     pose = mp.solutions.pose.Pose(model_complexity=1, smooth_landmarks=True,
-                                  min_detection_confidence=0.5,
-                                  min_tracking_confidence=0.5)
+                                  min_detection_confidence=0.6,
+                                  min_tracking_confidence=0.7)
     drawing = mp.solutions.drawing_utils
     mirror = args.mirror
     distance = 2.2
@@ -226,8 +230,11 @@ def main():
         joints = np.zeros((20, 3), dtype=np.float32)
         if result.pose_world_landmarks and result.pose_landmarks:
             lm = result.pose_landmarks.landmark
-            visible = min(lm[LEFT_SHOULDER].visibility, lm[RIGHT_SHOULDER].visibility)
-            if visible > 0.3:
+            # Clutter (boxes, chairs) can look like a faint person: only count
+            # a body whose shoulders and face are clearly visible.
+            visible = min(lm[LEFT_SHOULDER].visibility, lm[RIGHT_SHOULDER].visibility,
+                          lm[NOSE].visibility + 0.1)
+            if visible > args.min_visibility:
                 tracked = True
                 joints = to_kinect_joints(result.pose_world_landmarks,
                                           args.reach_gain)
