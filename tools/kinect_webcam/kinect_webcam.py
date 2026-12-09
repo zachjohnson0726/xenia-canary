@@ -48,7 +48,7 @@ def mid(a, b):
     return (a + b) * 0.5
 
 
-def to_kinect_joints(world, reach_gain=1.0):
+def to_kinect_joints(world, reach_gain=1.0, foreshorten=True):
     """MediaPipe world landmarks (meters, origin between the hips, y down,
     x to the image's right) to 20 Kinect joints relative to the hip center
     (y up, x to the sensor's left, z away from the sensor)."""
@@ -70,6 +70,8 @@ def to_kinect_joints(world, reach_gain=1.0):
         p[RIGHT_HIP], p[RIGHT_KNEE], p[RIGHT_ANKLE], p[RIGHT_FOOT],
     ]
     joints = np.array(joints, dtype=np.float32) - hip_center
+    if foreshorten:
+        foreshorten_arms(joints)
     # A webcam judges how far a hand reaches toward the screen poorly: make
     # forward/back arm movement bigger (dart throws, bowling, punches).
     if reach_gain != 1.0:
@@ -78,6 +80,32 @@ def to_kinect_joints(world, reach_gain=1.0):
             for i in arm:
                 joints[i, 2] = base + (joints[i, 2] - base) * reach_gain
     return joints
+
+
+def foreshorten_arms(joints):
+    """Work out how far each arm reaches toward the screen from how short it
+    looks: a bone pointing at the camera looks short, one held sideways looks
+    full length. A webcam's own depth guess barely changes between an arm held
+    out at the screen and a hand pulled back to the shoulder; this does.
+    Joints are Kinect-style: z grows away from the sensor."""
+    shoulder_width = float(np.linalg.norm(joints[4, :2] - joints[8, :2]))
+    for shoulder, elbow, wrist, hand in ((4, 5, 6, 7), (8, 9, 10, 11)):
+        s, e, w, h = (joints[i].copy() for i in (shoulder, elbow, wrist, hand))
+        new_z = []
+        base_z = s[2]
+        # Upper arm: forward unless the webcam clearly saw the elbow behind
+        # the shoulder. Forearm: follow the webcam's side (a hand pulled
+        # back toward the face is behind its elbow).
+        for a, b, ratio, behind in ((s, e, 0.75, 0.08), (e, w, 0.62, 0.02)):
+            length = max(float(np.linalg.norm(b - a)), ratio * shoulder_width)
+            seen = float(np.linalg.norm(b[:2] - a[:2]))
+            depth = math.sqrt(max(length * length - seen * seen, 0.0))
+            sign = 1.0 if (b[2] - a[2]) > behind else -1.0
+            base_z = base_z + sign * depth
+            new_z.append(base_z)
+        joints[elbow, 2] = new_z[0]
+        joints[wrist, 2] = new_z[1]
+        joints[hand, 2] = new_z[1] + float(np.clip(h[2] - w[2], -0.08, 0.08))
 
 
 def estimate_distance(image_landmarks, world, frame_width, fov_degrees):
@@ -169,9 +197,13 @@ def main():
                         help="How clearly a body must be seen to count as a "
                              "player, 0 to 1 (default 0.65); raise it if "
                              "furniture gets tracked")
-    parser.add_argument("--reach-gain", type=float, default=1.8,
+    parser.add_argument("--reach-gain", type=float, default=1.3,
                         help="How much bigger to make arm movement toward and "
-                             "away from the screen (default 1.8)")
+                             "away from the screen (default 1.3)")
+    parser.add_argument("--webcam-depth", action="store_true",
+                        help="Use the webcam's own guess of how far arms "
+                             "reach forward instead of working it out from "
+                             "how short they look")
     parser.add_argument("--smooth", type=float, default=1.2,
                         help="How steady the joints are when you hold still: "
                              "lower is steadier, higher follows faster "
@@ -237,7 +269,8 @@ def main():
             if visible > args.min_visibility:
                 tracked = True
                 joints = to_kinect_joints(result.pose_world_landmarks,
-                                          args.reach_gain)
+                                          args.reach_gain,
+                                          not args.webcam_depth)
                 if mirror:
                     joints[:, 0] *= -1.0
                     joints = joints[[0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7,
