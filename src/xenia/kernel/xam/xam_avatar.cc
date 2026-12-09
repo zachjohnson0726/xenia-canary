@@ -154,8 +154,18 @@ dword_result_t XamAvatarGetAssets_entry(
     pointer_t<XAM_OVERLAPPED> overlapped_ptr) {
   if (cvars::avatar_assets_empty_success) {
     if (result_buffer_ptr) {
-      std::memset(reinterpret_cast<void*>(result_buffer_ptr.host_address()), 0,
-                  0x1000);
+      // An avatar with nothing in it, laid out like XAM's results (guest
+      // pointers into the buffer): +0 points at the skeleton (joint count 0,
+      // joint array), +8 is the component count (0), +0xC and +0x10 point at
+      // the (empty) component arrays.
+      uint8_t* result =
+          reinterpret_cast<uint8_t*>(result_buffer_ptr.host_address());
+      const uint32_t base = result_buffer_ptr.guest_address();
+      std::memset(result, 0, 0x1000);
+      xe::store_and_swap<uint32_t>(result + 0x00, base + 0x100);
+      xe::store_and_swap<uint32_t>(result + 0x0C, base + 0x200);
+      xe::store_and_swap<uint32_t>(result + 0x10, base + 0x200);
+      xe::store_and_swap<uint32_t>(result + 0x104, base + 0x200);
     }
     if (gpu_resource_buffer_ptr) {
       std::memset(
