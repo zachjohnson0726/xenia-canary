@@ -85,6 +85,42 @@ def estimate_distance(image_landmarks, world, frame_width, fov_degrees):
     return focal * width_m / width_px
 
 
+class OneEuroFilter:
+    """Smooths joints a lot when they hold still (a steady cursor) and little
+    when they move fast (no lag on swings): the 1-euro filter."""
+
+    def __init__(self, min_cutoff=1.2, beta=1.5, d_cutoff=1.0):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.x = None
+        self.dx = None
+        self.t = None
+
+    @staticmethod
+    def _alpha(cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def reset(self):
+        self.x = None
+
+    def __call__(self, x, t):
+        if self.x is None:
+            self.x, self.dx, self.t = x.copy(), np.zeros_like(x), t
+            return x
+        dt = max(t - self.t, 1e-3)
+        self.t = t
+        dx = (x - self.x) / dt
+        a_d = self._alpha(self.d_cutoff, dt)
+        self.dx = self.dx + (dx - self.dx) * a_d
+        speed = np.linalg.norm(self.dx, axis=-1, keepdims=True)
+        cutoff = self.min_cutoff + self.beta * speed
+        a = 1.0 / (1.0 + (1.0 / (2.0 * math.pi * cutoff)) / dt)
+        self.x = self.x + (x - self.x) * a
+        return self.x.copy()
+
+
 def open_camera(index):
     capture = cv2.VideoCapture(index, cv2.CAP_DSHOW)
     if not capture.isOpened():
@@ -121,6 +157,10 @@ def main():
                         help="where the snapshot goes (default webcam_snapshot.jpg)")
     parser.add_argument("--countdown", type=float, default=5.0,
                         help="seconds to walk to your spot before it is set (default 5)")
+    parser.add_argument("--smooth", type=float, default=1.2,
+                        help="How steady the joints are when you hold still: "
+                             "lower is steadier, higher follows faster "
+                             "(default 1.2)")
     parser.add_argument("--hold", type=float, default=0.7,
                         help="seconds to keep the last pose when tracking drops (default 0.7)")
     parser.add_argument("--mirror", action="store_true", help="flip left and right")
@@ -152,6 +192,7 @@ def main():
     distance = 2.2
     sent = 0
     last_joints = None
+    joint_filter = OneEuroFilter(min_cutoff=args.smooth)
     last_tracked_time = 0.0
     calibration = None
     last_snapshot = 0.0
@@ -239,9 +280,9 @@ def main():
                 joints[:, 0] += offset_x
                 joints[:, 1] += args.hip_height + offset_y
                 joints[:, 2] += distance
-                # Light smoothing against webcam jitter.
-                if last_joints is not None:
-                    joints = last_joints + (joints - last_joints) * 0.6
+                # Smoothing against webcam jitter: steady when still, quick
+                # when moving.
+                joints = joint_filter(joints, time.time()).astype(np.float32)
                 last_joints = joints
                 last_tracked_time = time.time()
 
@@ -252,6 +293,7 @@ def main():
             joints = last_joints
         if not tracked:
             last_joints = None
+            joint_filter.reset()
 
         packet = b"KNCT" + struct.pack("<II", 1, 1 if tracked else 0) + joints.astype("<f4").tobytes()
         sock.sendto(packet, target)

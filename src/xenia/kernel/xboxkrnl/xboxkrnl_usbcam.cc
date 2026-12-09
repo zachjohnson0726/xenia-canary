@@ -133,6 +133,11 @@ DEFINE_bool(
     "a camera frame. Needs "
     "nui_image_stream_open_function and nui_image_release_function.",
     "Kinect");
+DEFINE_int32(nui_dump_threads_seconds, 0,
+             "Kinect research: every this many seconds, log each game thread's "
+             "return address and guest call stack, to see what a stuck game "
+             "waits on. 0 is off.",
+             "Kinect");
 DEFINE_string(nui_image_stream_open_function, "",
               "Kinect research: guest address of the title's NuiImageStreamOpen"
               "(type, resolution, flags, limit, event, handle) (hex, 82A69290 "
@@ -222,6 +227,40 @@ std::deque<PendingFrameRead> fake_camera_reads;
 std::deque<PendingCompletion> fake_camera_completions;
 object_ref<XHostThread> fake_camera_thread;
 
+// Logs every game thread's guest call stack (return addresses), for finding
+// what a stuck title waits on.
+void DumpGuestThreads() {
+  auto memory = kernel_memory();
+  auto threads = kernel_state()->object_table()->GetObjectsByType<XThread>();
+  XELOGI("Kinect: thread dump ({} threads)", threads.size());
+  for (auto& thread : threads) {
+    if (!thread->is_guest_thread() || !thread->thread_state()) {
+      continue;
+    }
+    auto ctx = thread->thread_state()->context();
+    const uint32_t lo = std::min(thread->stack_base(), thread->stack_limit());
+    const uint32_t hi = std::max(thread->stack_base(), thread->stack_limit());
+    std::string stack = fmt::format("{:08X}", uint32_t(ctx->lr));
+    uint32_t sp = static_cast<uint32_t>(ctx->r[1]);
+    for (int depth = 0; depth < 16; ++depth) {
+      if (sp < lo || sp + 4 > hi) {
+        break;
+      }
+      const uint32_t back =
+          xe::load_and_swap<uint32_t>(memory->TranslateVirtual(sp));
+      if (back <= sp || back < lo || back > hi) {
+        break;
+      }
+      const uint32_t lr =
+          xe::load_and_swap<uint32_t>(memory->TranslateVirtual(back - 8));
+      stack += fmt::format(" {:08X}", lr);
+      sp = back;
+    }
+    XELOGI("Kinect: thread {:08X} id {} '{}' r3 {:08X}: {}", thread->handle(),
+           thread->thread_id(), thread->name(), uint32_t(ctx->r[3]), stack);
+  }
+}
+
 // The fake camera's thread. It lives in the title process, like the camera
 // driver's completions would appear to the title, and calls completion routines
 // there: owed ones at once, frame reads filled about 30 times a second.
@@ -230,7 +269,16 @@ int FakeCameraMain() {
   XThread* thread = XThread::GetCurrentThread();
   auto next_frame = std::chrono::steady_clock::now() + 33ms;
   uint32_t frame = 0;
+  auto next_dump = std::chrono::steady_clock::now();
   while (true) {
+    if (cvars::nui_dump_threads_seconds > 0 &&
+        std::chrono::steady_clock::now() >= next_dump) {
+      if (frame > 0) {
+        DumpGuestThreads();
+      }
+      next_dump = std::chrono::steady_clock::now() +
+                  std::chrono::seconds(cvars::nui_dump_threads_seconds);
+    }
     std::vector<PendingCompletion> calls;
     {
       std::unique_lock<std::mutex> lock(fake_camera_mutex);
